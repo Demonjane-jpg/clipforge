@@ -43,6 +43,7 @@ from .director import (
     plan_storyboard_beats_local,
 )
 from .download_center import download_center, open_folder_in_explorer
+from .hardware_monitor import hardware_monitor
 from .engine import ProjectEngine
 from .face_swapper import swap_faces_in_image
 from .generator import (
@@ -261,11 +262,14 @@ async def _watch_project_file() -> None:
 async def lifespan(_app: FastAPI):
     download_center.configure_workspace(engine.workspace_dir, COMFYUI_DIR)
     await asyncio.to_thread(download_center.restore_from_disk)
+    hardware_monitor.configure_workspace(engine.workspace_dir)
+    hardware_monitor.start()
     watcher_task = asyncio.create_task(_watch_project_file())
     try:
         yield
     finally:
         watcher_task.cancel()
+        hardware_monitor.stop()
         download_center.persist_now()
 
 
@@ -521,6 +525,15 @@ class DownloadShutdownRequest(BaseModel):
 
 class DownloadOpenFolderRequest(BaseModel):
     path: str
+
+
+class HardwareProfileRequest(BaseModel):
+    profile: str | None = None
+    vram_mode: str | None = None
+    reserve_vram_gb: float | None = None
+    auto_free_after_job: bool | None = None
+    auto_free_vram_pct: float | None = None
+    auto_free_idle_sec: int | None = None
 
 
 class CivitaiApiKeyRequest(BaseModel):
@@ -2424,6 +2437,49 @@ async def api_downloads_open_folder(req: DownloadOpenFolderRequest) -> dict[str,
     return {"opened": opened, "path": str(p)}
 
 
+# -------------------------------------------------------------------------
+# Live Hardware Monitoring, Compatibility, Memory Mgmt, Profiles & Benchmarks
+# -------------------------------------------------------------------------
+@app.get("/api/hardware/live")
+async def api_hardware_live() -> dict[str, Any]:
+    hardware_monitor.configure_workspace(engine.workspace_dir)
+    return await asyncio.to_thread(hardware_monitor.get_snapshot, include_compatibility=True)
+
+
+@app.post("/api/hardware/free-memory")
+async def api_hardware_free_memory() -> dict[str, Any]:
+    res = await asyncio.to_thread(hardware_monitor.free_memory_now, COMFYUI_URL, reason="manual")
+    snap = await asyncio.to_thread(hardware_monitor.get_snapshot, include_compatibility=True)
+    return {"result": res, "hardware": snap}
+
+
+@app.post("/api/hardware/profile")
+async def api_hardware_update_profile(req: HardwareProfileRequest) -> dict[str, Any]:
+    try:
+        hardware_monitor.configure_workspace(engine.workspace_dir)
+        patch = {k: v for k, v in req.model_dump().items() if v is not None}
+        settings = await asyncio.to_thread(hardware_monitor.update_profile, patch)
+        snap = await asyncio.to_thread(hardware_monitor.get_snapshot, include_compatibility=True)
+        return {"settings": settings, "hardware": snap}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@app.post("/api/hardware/benchmark/run")
+async def api_hardware_run_benchmark() -> dict[str, Any]:
+    hardware_monitor.configure_workspace(engine.workspace_dir)
+    st = await asyncio.to_thread(hardware_monitor.start_quick_benchmark)
+    snap = await asyncio.to_thread(hardware_monitor.get_snapshot, include_compatibility=True)
+    return {"benchmark": st, "hardware": snap}
+
+
+@app.post("/api/hardware/benchmark/clear")
+async def api_hardware_clear_benchmarks() -> dict[str, Any]:
+    cleared = await asyncio.to_thread(hardware_monitor.clear_benchmarks)
+    snap = await asyncio.to_thread(hardware_monitor.get_snapshot, include_compatibility=True)
+    return {"cleared": cleared, "hardware": snap}
+
+
 @app.get("/api/generate/status")
 async def api_generate_status() -> dict[str, Any]:
     running = await asyncio.to_thread(is_comfyui_reachable)
@@ -2441,6 +2497,7 @@ async def api_generate_status() -> dict[str, Any]:
     starter_packs = await asyncio.to_thread(get_starter_packs, COMFYUI_DIR)
     civitai_key = await asyncio.to_thread(get_civitai_key_status, engine.workspace_dir)
     downloads_summary = await asyncio.to_thread(_build_downloads_summary)
+    hw_snapshot = await asyncio.to_thread(hardware_monitor.get_snapshot, include_compatibility=False)
     return {
         "comfyui_url": COMFYUI_URL,
         "comfyui_dir": str(COMFYUI_DIR),
@@ -2465,6 +2522,7 @@ async def api_generate_status() -> dict[str, Any]:
         "checkpoints": checkpoints,
         "starter_packs": starter_packs,
         "downloads": downloads_summary,
+        "hardware": hw_snapshot,
         "civitai": {
             **civitai_key,
             "downloads": _merged_civitai_downloads(),

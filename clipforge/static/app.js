@@ -97,6 +97,44 @@ const el = {
   chkDlAutoResume: document.getElementById("chkDlAutoResume"),
   chkDlNotify: document.getElementById("chkDlNotify"),
   chkSettingsShutdown: document.getElementById("chkSettingsShutdown"),
+  hardwareAnchor: document.getElementById("hardwareAnchor"),
+  btnHardwareCircle: document.getElementById("btnHardwareCircle"),
+  hardwareRingArc: document.getElementById("hardwareRingArc"),
+  hardwareCircleCenter: document.getElementById("hardwareCircleCenter"),
+  hardwareHoverCard: document.getElementById("hardwareHoverCard"),
+  hardwareHoverBody: document.getElementById("hardwareHoverBody"),
+  hardwareDetailPanel: document.getElementById("hardwareDetailPanel"),
+  hwTierBadge: document.getElementById("hwTierBadge"),
+  btnHwFreeVramTop: document.getElementById("btnHwFreeVramTop"),
+  btnCloseHardwareDetail: document.getElementById("btnCloseHardwareDetail"),
+  hwTabLive: document.getElementById("hwTabLive"),
+  hwTabCompat: document.getElementById("hwTabCompat"),
+  hwTabBench: document.getElementById("hwTabBench"),
+  hwTabProfiles: document.getElementById("hwTabProfiles"),
+  hwPaneLive: document.getElementById("hwPaneLive"),
+  hwPaneCompat: document.getElementById("hwPaneCompat"),
+  hwPaneBench: document.getElementById("hwPaneBench"),
+  hwPaneProfiles: document.getElementById("hwPaneProfiles"),
+  hwSpecsBanner: document.getElementById("hwSpecsBanner"),
+  hwMetricsGrid: document.getElementById("hwMetricsGrid"),
+  hwSparkSvg: document.getElementById("hwSparkSvg"),
+  hwCompatSummary: document.getElementById("hwCompatSummary"),
+  hwCompatFilterRow: document.getElementById("hwCompatFilterRow"),
+  hwCompatList: document.getElementById("hwCompatList"),
+  btnRunHwBench: document.getElementById("btnRunHwBench"),
+  btnClearHwBench: document.getElementById("btnClearHwBench"),
+  hwBenchSummary: document.getElementById("hwBenchSummary"),
+  hwJobBenchList: document.getElementById("hwJobBenchList"),
+  hwRecProfileText: document.getElementById("hwRecProfileText"),
+  hwProfileChipRow: document.getElementById("hwProfileChipRow"),
+  hwProfileDesc: document.getElementById("hwProfileDesc"),
+  btnHwFreeVramProf: document.getElementById("btnHwFreeVramProf"),
+  hwLastFreeText: document.getElementById("hwLastFreeText"),
+  chkHwAutoFreeJob: document.getElementById("chkHwAutoFreeJob"),
+  hwAutoFreeThreshRow: document.getElementById("hwAutoFreeThreshRow"),
+  hwAutoFreeIdleRow: document.getElementById("hwAutoFreeIdleRow"),
+  hwVramModeRow: document.getElementById("hwVramModeRow"),
+  hwReserveRow: document.getElementById("hwReserveRow"),
   importPathInput: document.getElementById("importPathInput"),
   btnImportPath: document.getElementById("btnImportPath"),
   fileUploadInput: document.getElementById("fileUploadInput"),
@@ -3753,6 +3791,7 @@ async function refreshGeneratorStatus() {
     renderJobs(data.jobs);
     renderGallery(data.gallery, data.videos);
     renderDownloadsCenter(data);
+    if (data.hardware) renderHardwareMonitor(data.hardware, true);
 
     if (el.voiceStatusBadge && data.voice) {
       el.voiceStatusBadge.textContent = data.voice.ready ? "F5-TTS Ready" : "F5-TTS Offline";
@@ -5530,7 +5569,511 @@ document.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape" && downloadsUiState.detailOpen) {
     setDownloadsDetailOpen(false);
   }
+  if (ev.key === "Escape" && hwUiState.detailOpen) {
+    setHardwareDetailOpen(false);
+  }
 });
+
+// ---------------------------------------------------------------------------
+// Top-Right Live Hardware Monitor + Sparklines + Compatibility + Benchmarks + Profiles
+// ---------------------------------------------------------------------------
+const hwUiState = {
+  detailOpen: false,
+  hovering: false,
+  activeTab: "live",
+  compatFilter: "all",
+  lastData: null,
+  pollTimer: null,
+};
+
+function hwColorForPct(pct) {
+  if (pct >= 90) return "#ef4444";
+  if (pct >= 75) return "#f59e0b";
+  if (pct >= 45) return "#06b6d4";
+  return "#10b981";
+}
+
+function hwColorForTemp(temp) {
+  if (temp === null || temp === undefined) return "#94a3b8";
+  if (temp >= 85) return "#ef4444";
+  if (temp >= 74) return "#f59e0b";
+  return "#10b981";
+}
+
+function setHardwareTab(tabName) {
+  hwUiState.activeTab = tabName;
+  for (const [k, btn, pane] of [
+    ["live", el.hwTabLive, el.hwPaneLive],
+    ["compat", el.hwTabCompat, el.hwPaneCompat],
+    ["bench", el.hwTabBench, el.hwPaneBench],
+    ["profiles", el.hwTabProfiles, el.hwPaneProfiles],
+  ]) {
+    if (btn) btn.classList.toggle("active", k === tabName);
+    if (pane) pane.classList.toggle("hidden", k !== tabName);
+  }
+}
+
+function setHardwareDetailOpen(open) {
+  hwUiState.detailOpen = Boolean(open);
+  if (hwUiState.detailOpen && downloadsUiState.detailOpen) {
+    setDownloadsDetailOpen(false);
+  }
+  if (el.hardwareDetailPanel) el.hardwareDetailPanel.classList.toggle("hidden", !hwUiState.detailOpen);
+  if (el.btnHardwareCircle) {
+    el.btnHardwareCircle.classList.toggle("open", hwUiState.detailOpen);
+    el.btnHardwareCircle.setAttribute("aria-expanded", String(hwUiState.detailOpen));
+  }
+  if (el.hardwareHoverCard) {
+    el.hardwareHoverCard.classList.toggle("hidden", hwUiState.detailOpen || !hwUiState.hovering);
+  }
+  if (hwUiState.detailOpen) {
+    pollHardwareLive();
+  }
+}
+
+async function pollHardwareLive() {
+  try {
+    const hw = await apiCall("/api/hardware/live");
+    renderHardwareMonitor(hw, false);
+    const delay = hwUiState.detailOpen || hw.benchmarks?.running ? 1000 : 2500;
+    clearTimeout(hwUiState.pollTimer);
+    hwUiState.pollTimer = setTimeout(pollHardwareLive, delay);
+  } catch (_) {
+    clearTimeout(hwUiState.pollTimer);
+    hwUiState.pollTimer = setTimeout(pollHardwareLive, 3500);
+  }
+}
+
+function renderHwSparklines(history) {
+  if (!el.hwSparkSvg || !history) return;
+  const ns = "http://www.w3.org/2000/svg";
+  el.hwSparkSvg.innerHTML = "";
+  for (const frac of [0.25, 0.5, 0.75]) {
+    const ln = document.createElementNS(ns, "line");
+    const y = 72 - 72 * frac;
+    ln.setAttribute("x1", "0");
+    ln.setAttribute("x2", "420");
+    ln.setAttribute("y1", y.toFixed(1));
+    ln.setAttribute("y2", y.toFixed(1));
+    ln.setAttribute("stroke", "rgba(70,84,112,0.35)");
+    ln.setAttribute("stroke-width", "1");
+    el.hwSparkSvg.appendChild(ln);
+  }
+  const series = [
+    [history.gpu_util || [], "#22d3ee"],
+    [history.vram_pct || [], "#a855f7"],
+    [history.cpu_util || [], "#fbbf24"],
+    [history.ram_pct || [], "#34d399"],
+  ];
+  for (const [vals, col] of series) {
+    if (vals.length < 2) continue;
+    const pts = vals
+      .map((v, i) => {
+        const x = (i / Math.max(1, vals.length - 1)) * 412 + 4;
+        const y = 68 - (Math.max(0, Math.min(100, Number(v) || 0)) / 100) * 62;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(" ");
+    const pl = document.createElementNS(ns, "polyline");
+    pl.setAttribute("fill", "none");
+    pl.setAttribute("stroke", col);
+    pl.setAttribute("stroke-width", "1.7");
+    pl.setAttribute("points", pts);
+    el.hwSparkSvg.appendChild(pl);
+  }
+}
+
+function renderHardwareMonitor(hw, partial) {
+  if (!el.btnHardwareCircle || !hw) return;
+  if (partial && hwUiState.lastData && (!hw.compatibility || hw.compatibility.length === 0)) {
+    hw = {
+      ...hw,
+      compatibility: hwUiState.lastData.compatibility || [],
+      compat_warning_count: hwUiState.lastData.compat_warning_count || 0,
+      compat_tight_count: hwUiState.lastData.compat_tight_count || 0,
+    };
+  }
+  hwUiState.lastData = hw;
+
+  const r = hw.readings || {};
+  const s = hw.specs || {};
+  const hasGpu = Boolean(s.gpu_available);
+  const primaryPct = hasGpu ? Number(r.gpu_util_pct || 0) : Number(r.cpu_util_pct || 0);
+  const ringFrac = Math.max(0.03, Math.min(1, (hasGpu ? Number(r.vram_pct || 0) : Number(r.cpu_util_pct || 0)) / 100));
+  const ringCol = hwColorForPct(hasGpu ? Math.max(Number(r.vram_pct || 0), Number(r.gpu_temp_c || 0) >= 85 ? 95 : 0) : Number(r.cpu_util_pct || 0));
+
+  const circ = 2 * Math.PI * 15;
+  if (el.hardwareRingArc) {
+    el.hardwareRingArc.setAttribute("stroke-dasharray", circ.toFixed(2));
+    el.hardwareRingArc.setAttribute("stroke-dashoffset", (circ * (1 - ringFrac)).toFixed(2));
+    el.hardwareRingArc.style.stroke = ringCol;
+  }
+  if (el.hardwareCircleCenter) {
+    el.hardwareCircleCenter.textContent = hw.benchmarks?.running
+      ? `${Math.round(hw.benchmarks.pct || 0)}%`
+      : `${Math.round(Math.min(99, primaryPct))}%`;
+  }
+
+  // Hover quick-view
+  if (el.hardwareHoverBody) {
+    el.hardwareHoverBody.innerHTML = "";
+    const top = document.createElement("div");
+    top.className = "downloads-overall-top";
+    const tl = document.createElement("span");
+    tl.textContent = "🖥 Live Hardware";
+    const tr = document.createElement("span");
+    tr.className = "downloads-mini-tag";
+    tr.textContent = hw.settings?.profile || "auto";
+    top.append(tl, tr);
+    el.hardwareHoverBody.appendChild(top);
+
+    const gname = document.createElement("div");
+    gname.className = "downloads-item-sub";
+    gname.textContent = s.gpu_name || "Detecting GPU…";
+    el.hardwareHoverBody.appendChild(gname);
+
+    const rows = [
+      ["GPU", `${Math.round(r.gpu_util_pct || 0)}%`, Number(r.gpu_util_pct || 0)],
+      ["VRAM", `${(r.vram_used_gb || 0).toFixed(1)}/${(r.vram_total_gb || 0).toFixed(1)} GB`, Number(r.vram_pct || 0)],
+      ["CPU", `${Math.round(r.cpu_util_pct || 0)}%`, Number(r.cpu_util_pct || 0)],
+      ["RAM", `${(r.ram_used_gb || 0).toFixed(1)}/${(r.ram_total_gb || 0).toFixed(1)} GB`, Number(r.ram_pct || 0)],
+    ];
+    for (const [lbl, val, pct] of rows) {
+      const row = document.createElement("div");
+      row.className = "downloads-hover-row";
+      const l = document.createElement("span");
+      l.textContent = lbl;
+      const v = document.createElement("span");
+      v.style.color = hwColorForPct(pct);
+      v.textContent = val;
+      row.append(l, v);
+      const bar = document.createElement("div");
+      bar.className = "hw-mini-bar";
+      const bf = document.createElement("div");
+      bf.className = "hw-mini-bar-fill";
+      bf.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+      bf.style.background = hwColorForPct(pct);
+      bar.appendChild(bf);
+      el.hardwareHoverBody.append(row, bar);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "downloads-hover-meta";
+    const gt = r.gpu_temp_c != null ? `${Math.round(r.gpu_temp_c)}°C` : "—";
+    const gp = r.gpu_power_w != null ? `${Math.round(r.gpu_power_w)}W` : "—";
+    const ct = r.cpu_temp_c != null ? `${Math.round(r.cpu_temp_c)}°C` : "N/A";
+    meta.textContent = `🌡 GPU ${gt} · ⚡ ${gp} · CPU ${ct}`;
+    const hint = document.createElement("div");
+    hint.className = "downloads-hover-hint";
+    hint.textContent = "Click for sparklines, VRAM compatibility, benchmarks & profiles";
+    el.hardwareHoverBody.append(meta, hint);
+  }
+
+  if (el.hwTierBadge) el.hwTierBadge.textContent = s.hardware_tier || "Local";
+  if (el.hwTabCompat) {
+    const wc = hw.compat_warning_count || 0;
+    el.hwTabCompat.textContent = wc > 0 ? `Models (${wc}⚠)` : "Models";
+  }
+
+  // Live Tab
+  if (el.hwSpecsBanner) {
+    el.hwSpecsBanner.innerHTML = "";
+    const row1 = document.createElement("div");
+    row1.className = "downloads-settings-row";
+    const gn = document.createElement("span");
+    gn.className = "downloads-settings-title";
+    gn.textContent = s.gpu_name || "No NVIDIA GPU";
+    const dr = document.createElement("span");
+    dr.className = "downloads-footer-ready";
+    dr.textContent = s.gpu_driver ? `Driver ${s.gpu_driver}` : "";
+    row1.append(gn, dr);
+    const row2 = document.createElement("div");
+    row2.className = "downloads-item-sub";
+    row2.textContent = `${s.cpu_name || "CPU"} · ${s.cpu_threads || 0} threads · ${(s.ram_total_gb || 0).toFixed(0)} GB RAM`;
+    el.hwSpecsBanner.append(row1, row2);
+  }
+
+  if (el.hwMetricsGrid) {
+    el.hwMetricsGrid.innerHTML = "";
+    const drv = (r.storage || [])[0];
+    const powPct = r.gpu_power_w && r.gpu_power_limit_w ? (r.gpu_power_w / r.gpu_power_limit_w) * 100 : 0;
+    const tiles = [
+      ["GPU UTIL", `${Math.round(r.gpu_util_pct || 0)}%`, hasGpu ? "Compute" : "N/A", Number(r.gpu_util_pct || 0), hwColorForPct(Number(r.gpu_util_pct || 0))],
+      ["VRAM", `${(r.vram_used_gb || 0).toFixed(1)} / ${(r.vram_total_gb || 0).toFixed(1)} GB`, `${Math.round(r.vram_pct || 0)}%`, Number(r.vram_pct || 0), hwColorForPct(Number(r.vram_pct || 0))],
+      ["GPU TEMP", r.gpu_temp_c != null ? `${Math.round(r.gpu_temp_c)}°C` : "N/A", r.gpu_fan_pct != null ? `Fan ${Math.round(r.gpu_fan_pct)}%` : "Core", Number(r.gpu_temp_c || 0), hwColorForTemp(r.gpu_temp_c)],
+      ["GPU POWER", r.gpu_power_w != null ? `${Math.round(r.gpu_power_w)} W` : "N/A", r.gpu_power_limit_w ? `Limit ${Math.round(r.gpu_power_limit_w)}W` : "Board", powPct, "#a855f7"],
+      ["CPU UTIL", `${Math.round(r.cpu_util_pct || 0)}%`, `${s.cpu_threads || 0}T`, Number(r.cpu_util_pct || 0), hwColorForPct(Number(r.cpu_util_pct || 0))],
+      ["CPU TEMP", r.cpu_temp_c != null ? `${Math.round(r.cpu_temp_c)}°C` : "N/A", r.cpu_temp_source || "", Number(r.cpu_temp_c || 0), hwColorForTemp(r.cpu_temp_c)],
+      ["SYSTEM RAM", `${(r.ram_used_gb || 0).toFixed(1)} / ${(r.ram_total_gb || 0).toFixed(1)} GB`, `${Math.round(r.ram_pct || 0)}%`, Number(r.ram_pct || 0), hwColorForPct(Number(r.ram_pct || 0))],
+      [drv ? `STORAGE (${drv.volume})` : "STORAGE", drv ? `${Math.round(drv.free_gb)} GB free` : "N/A", drv ? `${Math.round(drv.pct)}% used` : "", drv ? Number(drv.pct || 0) : 0, hwColorForPct(drv ? Number(drv.pct || 0) : 0)],
+    ];
+    for (const [lbl, val, sub, pct, col] of tiles) {
+      const t = document.createElement("div");
+      t.className = "downloads-metric-tile";
+      const hd = document.createElement("div");
+      hd.className = "hw-tile-head";
+      const hl = document.createElement("span");
+      hl.textContent = lbl;
+      const hs = document.createElement("span");
+      hs.textContent = sub;
+      hd.append(hl, hs);
+      const v = document.createElement("div");
+      v.className = "downloads-metric-val";
+      v.style.color = col;
+      v.textContent = val;
+      const bar = document.createElement("div");
+      bar.className = "hw-mini-bar";
+      const bf = document.createElement("div");
+      bf.className = "hw-mini-bar-fill";
+      bf.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+      bf.style.background = col;
+      bar.appendChild(bf);
+      t.append(hd, v, bar);
+      el.hwMetricsGrid.appendChild(t);
+    }
+  }
+  renderHwSparklines(hw.history);
+
+  // Compatibility Tab
+  if (el.hwCompatList) {
+    const compat = hw.compatibility || [];
+    const optCnt = compat.filter((c) => c.status === "optimal").length;
+    if (el.hwCompatSummary) {
+      el.hwCompatSummary.textContent = `${optCnt} Optimal · ${hw.compat_tight_count || 0} Tight · ${hw.compat_warning_count || 0} Warn`;
+    }
+    const filtered = compat.filter((c) => {
+      if (hwUiState.compatFilter === "warn") return c.status !== "optimal";
+      if (hwUiState.compatFilter === "video") return c.kind === "video";
+      if (hwUiState.compatFilter === "image") return c.kind === "image";
+      return true;
+    });
+    el.hwCompatList.innerHTML = "";
+    for (const item of filtered) {
+      const card = document.createElement("div");
+      card.className = "downloads-item-card";
+      const top = document.createElement("div");
+      top.className = "downloads-item-top";
+      const nm = document.createElement("span");
+      nm.className = "downloads-item-name";
+      nm.textContent = item.name || item.id;
+      const badges = document.createElement("div");
+      badges.className = "downloads-item-badges";
+      if (item.ready) {
+        const rb = document.createElement("span");
+        rb.className = "downloads-mini-tag";
+        rb.textContent = "Installed";
+        badges.appendChild(rb);
+      }
+      const sb = document.createElement("span");
+      sb.className = `downloads-mini-tag ${item.status === "warning" ? "failed" : item.status === "tight" ? "paused" : "done"}`;
+      sb.textContent = item.status === "warning" ? "Exceeds VRAM" : item.status === "tight" ? "Tight" : "Optimal";
+      badges.appendChild(sb);
+      top.append(nm, badges);
+      const meta = document.createElement("div");
+      meta.className = "downloads-item-sub";
+      meta.textContent = `Est. VRAM: ${item.est_vram_gb} GB · Rec. RAM: ${item.est_ram_gb} GB · Disk: ${item.disk_gb} GB`;
+      card.append(top, meta);
+      if (item.warning) {
+        const w = document.createElement("div");
+        w.className = "downloads-item-err";
+        w.style.color = item.status === "warning" ? "#f87171" : "#fbbf24";
+        w.textContent = `⚠ ${item.warning}`;
+        card.appendChild(w);
+      }
+      el.hwCompatList.appendChild(card);
+    }
+  }
+
+  // Benchmarks Tab
+  const b = hw.benchmarks || {};
+  if (el.btnRunHwBench) {
+    el.btnRunHwBench.disabled = Boolean(b.running);
+    el.btnRunHwBench.textContent = b.running ? "Running…" : "⚡ Run Benchmark";
+  }
+  if (el.btnClearHwBench) {
+    el.btnClearHwBench.classList.toggle("hidden", (b.quick_runs || []).length === 0 && (b.job_runs || []).length === 0);
+  }
+  if (el.hwBenchSummary) {
+    el.hwBenchSummary.innerHTML = "";
+    if (b.running) {
+      const st = document.createElement("div");
+      st.className = "downloads-item-sub";
+      st.textContent = `${b.stage || "Running…"} (${Math.round(b.pct || 0)}%)`;
+      const tr = document.createElement("div");
+      tr.className = "downloads-progress-track";
+      const fl = document.createElement("div");
+      fl.className = "downloads-progress-fill";
+      fl.style.width = `${Math.max(4, Math.min(100, b.pct || 0))}%`;
+      tr.appendChild(fl);
+      el.hwBenchSummary.append(st, tr);
+    } else if ((b.quick_runs || []).length > 0) {
+      const last = b.quick_runs[0];
+      const sc = document.createElement("div");
+      sc.className = "downloads-metric-val speed";
+      sc.textContent = `AI Readiness Score: ${last.score}/100 (${last.rating})`;
+      const det = document.createElement("div");
+      det.className = "downloads-item-sub";
+      det.textContent = `CPU ${last.cpu_hash_mbps} MB/s · RAM ${last.ram_bandwidth_gbps} GB/s · Disk W/R ${last.storage_write_mbps}/${last.storage_read_mbps} MB/s · Encode (${last.encode_codec}) ${last.encode_fps} fps`;
+      el.hwBenchSummary.append(sc, det);
+    } else {
+      const d = document.createElement("div");
+      d.className = "downloads-item-sub";
+      d.textContent = "Click Run Benchmark for a quick 4-second CPU, RAM, storage, and video encode test.";
+      el.hwBenchSummary.appendChild(d);
+    }
+  }
+  if (el.hwJobBenchList) {
+    el.hwJobBenchList.innerHTML = "";
+    const jr = b.job_runs || [];
+    if (jr.length === 0) {
+      const em = document.createElement("div");
+      em.className = "downloads-empty-box";
+      em.textContent = "Real AI generation job speeds & VRAM/thermal readings will be logged here automatically.";
+      el.hwJobBenchList.appendChild(em);
+    } else {
+      for (const j of jr) {
+        const card = document.createElement("div");
+        card.className = "downloads-item-card";
+        const top = document.createElement("div");
+        top.className = "downloads-item-top";
+        const nm = document.createElement("span");
+        nm.className = "downloads-item-name";
+        nm.textContent = `${j.model_id} (${j.kind})`;
+        const dur = document.createElement("span");
+        dur.className = "downloads-mini-tag done";
+        dur.textContent = `${j.duration_sec}s`;
+        top.append(nm, dur);
+        const sub = document.createElement("div");
+        sub.className = "downloads-item-sub";
+        sub.textContent = `VRAM ${((j.vram_used_mb || 0) / 1024).toFixed(1)} GB · Temp ${j.gpu_temp_c ?? "—"}°C · Power ${j.gpu_power_w ?? "—"}W`;
+        card.append(top, sub);
+        el.hwJobBenchList.appendChild(card);
+      }
+    }
+  }
+
+  // Profiles Tab
+  const ps = hw.settings || {};
+  if (el.hwRecProfileText) el.hwRecProfileText.textContent = s.recommended_profile ? `Recommended: ${s.recommended_profile}` : "";
+  if (el.hwProfileChipRow) {
+    el.hwProfileChipRow.querySelectorAll("button[data-prof]").forEach((btn) => {
+      btn.classList.toggle("active-chip", btn.dataset.prof === ps.profile);
+    });
+  }
+  if (el.hwProfileDesc) {
+    const meta = (hw.profiles || []).find((p) => p.id === ps.profile);
+    el.hwProfileDesc.textContent = meta?.description || "";
+  }
+  if (el.hwLastFreeText) {
+    const lf = hw.memory_mgmt?.last_free;
+    el.hwLastFreeText.textContent = lf
+      ? `Last cleanup (${lf.reason}): freed ${Math.round(lf.freed_vram_mb || 0)} MB`
+      : "Unloads ComfyUI models from GPU VRAM without closing ClipForge.";
+  }
+  if (el.chkHwAutoFreeJob) el.chkHwAutoFreeJob.checked = Boolean(ps.auto_free_after_job);
+  if (el.hwAutoFreeThreshRow) {
+    el.hwAutoFreeThreshRow.querySelectorAll("button[data-thresh]").forEach((btn) => {
+      btn.classList.toggle("active-chip", Math.abs(Number(btn.dataset.thresh) - Number(ps.auto_free_vram_pct || 0)) < 0.5);
+    });
+  }
+  if (el.hwAutoFreeIdleRow) {
+    el.hwAutoFreeIdleRow.querySelectorAll("button[data-idle]").forEach((btn) => {
+      btn.classList.toggle("active-chip", Number(btn.dataset.idle) === Number(ps.auto_free_idle_sec || 0));
+    });
+  }
+  if (el.hwVramModeRow) {
+    el.hwVramModeRow.querySelectorAll("button[data-vmode]").forEach((btn) => {
+      btn.classList.toggle("active-chip", btn.dataset.vmode === ps.vram_mode);
+    });
+  }
+  if (el.hwReserveRow) {
+    el.hwReserveRow.querySelectorAll("button[data-res]").forEach((btn) => {
+      btn.classList.toggle("active-chip", Math.abs(Number(btn.dataset.res) - Number(ps.reserve_vram_gb || 2)) < 0.1);
+    });
+  }
+}
+
+async function postHwAction(path, body = {}) {
+  try {
+    const res = await apiCall(path, "POST", body);
+    if (res.hardware) renderHardwareMonitor(res.hardware, false);
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+if (el.btnHardwareCircle) {
+  el.btnHardwareCircle.addEventListener("mouseenter", () => {
+    hwUiState.hovering = true;
+    if (!hwUiState.detailOpen && el.hardwareHoverCard) el.hardwareHoverCard.classList.remove("hidden");
+  });
+  el.btnHardwareCircle.addEventListener("mouseleave", () => {
+    hwUiState.hovering = false;
+    if (el.hardwareHoverCard) el.hardwareHoverCard.classList.add("hidden");
+  });
+  el.btnHardwareCircle.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    setHardwareDetailOpen(!hwUiState.detailOpen);
+  });
+}
+if (el.btnCloseHardwareDetail) el.btnCloseHardwareDetail.addEventListener("click", () => setHardwareDetailOpen(false));
+for (const btn of [el.hwTabLive, el.hwTabCompat, el.hwTabBench, el.hwTabProfiles]) {
+  if (btn) btn.addEventListener("click", () => setHardwareTab(btn.dataset.hwtab || "live"));
+}
+for (const btn of [el.btnHwFreeVramTop, el.btnHwFreeVramProf]) {
+  if (btn) btn.addEventListener("click", () => postHwAction("/api/hardware/free-memory"));
+}
+if (el.btnRunHwBench) el.btnRunHwBench.addEventListener("click", () => postHwAction("/api/hardware/benchmark/run"));
+if (el.btnClearHwBench) el.btnClearHwBench.addEventListener("click", () => postHwAction("/api/hardware/benchmark/clear"));
+if (el.hwCompatFilterRow) {
+  el.hwCompatFilterRow.addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-cfilt]");
+    if (!b) return;
+    hwUiState.compatFilter = b.dataset.cfilt || "all";
+    el.hwCompatFilterRow.querySelectorAll("button[data-cfilt]").forEach((x) => x.classList.toggle("active-chip", x === b));
+    if (hwUiState.lastData) renderHardwareMonitor(hwUiState.lastData, false);
+  });
+}
+if (el.hwProfileChipRow) {
+  el.hwProfileChipRow.addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-prof]");
+    if (b) postHwAction("/api/hardware/profile", { profile: b.dataset.prof });
+  });
+}
+if (el.chkHwAutoFreeJob) {
+  el.chkHwAutoFreeJob.addEventListener("change", () =>
+    postHwAction("/api/hardware/profile", { auto_free_after_job: el.chkHwAutoFreeJob.checked }),
+  );
+}
+if (el.hwAutoFreeThreshRow) {
+  el.hwAutoFreeThreshRow.addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-thresh]");
+    if (b) postHwAction("/api/hardware/profile", { auto_free_vram_pct: Number(b.dataset.thresh || 0) });
+  });
+}
+if (el.hwAutoFreeIdleRow) {
+  el.hwAutoFreeIdleRow.addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-idle]");
+    if (b) postHwAction("/api/hardware/profile", { auto_free_idle_sec: Number(b.dataset.idle || 0) });
+  });
+}
+if (el.hwVramModeRow) {
+  el.hwVramModeRow.addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-vmode]");
+    if (b) postHwAction("/api/hardware/profile", { vram_mode: b.dataset.vmode });
+  });
+}
+if (el.hwReserveRow) {
+  el.hwReserveRow.addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-res]");
+    if (b) postHwAction("/api/hardware/profile", { reserve_vram_gb: Number(b.dataset.res || 2) });
+  });
+}
+document.addEventListener("click", (ev) => {
+  if (!hwUiState.detailOpen || !el.hardwareAnchor) return;
+  if (!el.hardwareAnchor.contains(ev.target)) setHardwareDetailOpen(false);
+});
+pollHardwareLive();
 
 // Bootstrap
 (async function init() {

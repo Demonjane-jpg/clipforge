@@ -174,9 +174,11 @@ pub struct ClipForgeApp {
 
     pub summary: ProjectSummary,
     pub gen_status: GeneratorStatus,
+    pub hardware: HardwareSnapshot,
     pub sfx_catalog: Vec<SfxItem>,
     pub ws_connected: bool,
     pub last_gen_poll: Instant,
+    pub last_hw_poll: Instant,
 
     // Navigation & Selection
     pub ui_mode: UiMode,
@@ -308,6 +310,10 @@ pub struct ClipForgeApp {
     pub dl_speed_limit_buf: String,
     pub dl_custom_dir_buf: String,
     pub dl_settings_synced: bool,
+    pub show_hardware_popover: bool,
+    pub hardware_circle_rect: Option<egui::Rect>,
+    pub hardware_tab: usize,
+    pub hw_compat_filter: String,
 
     // CivitAI Browser State
     pub civitai_url_buf: String,
@@ -360,6 +366,7 @@ impl ClipForgeApp {
 
         api.send(ApiCommand::RefreshState);
         api.send(ApiCommand::RefreshGenStatus);
+        api.send(ApiCommand::RefreshHardware);
         api.send(ApiCommand::LoadSfxCatalog);
 
         Self {
@@ -368,9 +375,11 @@ impl ClipForgeApp {
             player,
             summary: ProjectSummary::default(),
             gen_status: GeneratorStatus::default(),
+            hardware: HardwareSnapshot::default(),
             sfx_catalog: Vec::new(),
             ws_connected: false,
             last_gen_poll: Instant::now(),
+            last_hw_poll: Instant::now(),
             ui_mode: UiMode::Simple,
             simple_intent: SimpleIntent::Photo,
             simple_unfiltered: false,
@@ -489,6 +498,10 @@ impl ClipForgeApp {
             dl_speed_limit_buf: "0".into(),
             dl_custom_dir_buf: String::new(),
             dl_settings_synced: false,
+            show_hardware_popover: false,
+            hardware_circle_rect: None,
+            hardware_tab: 0,
+            hw_compat_filter: "all".into(),
             civitai_url_buf: String::new(),
             civitai_search_buf: String::new(),
             civitai_type_filter: "All".into(),
@@ -921,7 +934,21 @@ impl ClipForgeApp {
                         self.dl_custom_dir_buf = st.downloads.settings.custom_destination.clone();
                         self.dl_settings_synced = true;
                     }
+                    if st.hardware.readings.timestamp > 0.0 {
+                        let prev_compat = self.hardware.compatibility.clone();
+                        let prev_warn = self.hardware.compat_warning_count;
+                        let prev_tight = self.hardware.compat_tight_count;
+                        self.hardware = st.hardware.clone();
+                        if self.hardware.compatibility.is_empty() && !prev_compat.is_empty() {
+                            self.hardware.compatibility = prev_compat;
+                            self.hardware.compat_warning_count = prev_warn;
+                            self.hardware.compat_tight_count = prev_tight;
+                        }
+                    }
                     self.gen_status = st;
+                }
+                ApiEvent::HardwareUpdated(hw) => {
+                    self.hardware = hw;
                 }
                 ApiEvent::SfxCatalogLoaded(items) => {
                     self.sfx_catalog = items;
@@ -1190,7 +1217,22 @@ impl eframe::App for ClipForgeApp {
             self.last_gen_poll = Instant::now();
             self.api.send(ApiCommand::RefreshGenStatus);
         }
-        ctx.request_repaint_after(Duration::from_millis(if active_jobs || active_dls { 350 } else { 1000 }));
+        let hw_interval = if self.show_hardware_popover || self.hardware.benchmarks.running {
+            Duration::from_millis(1000)
+        } else {
+            Duration::from_millis(2500)
+        };
+        if self.last_hw_poll.elapsed() >= hw_interval {
+            self.last_hw_poll = Instant::now();
+            self.api.send(ApiCommand::RefreshHardware);
+        }
+        ctx.request_repaint_after(Duration::from_millis(
+            if active_jobs || active_dls || self.show_hardware_popover || self.hardware.benchmarks.running {
+                350
+            } else {
+                1000
+            },
+        ));
 
         // Prune expired toasts
         self.toasts.retain(|t| t.created.elapsed() < Duration::from_secs(4));

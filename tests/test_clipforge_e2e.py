@@ -1722,6 +1722,88 @@ def test_full_download_manager_capabilities(tmp_path: Path, monkeypatch) -> None
     assert r_hist.status_code == 200 and r_hist.json()["cleared"] == 1
 
 
+def test_live_hardware_monitoring_compatibility_profiles_and_benchmarks(tmp_path: Path, monkeypatch) -> None:
+    """Verify Live Hardware Monitor: telemetry readings/history, model VRAM compatibility warnings,
+    performance profiles + ComfyUI launch args, memory cleanup, and quick + real-job benchmarks."""
+    import time
+    from clipforge.hardware_monitor import HardwareMonitor
+
+    ws = tmp_path / "ws_hw"
+    mon = HardwareMonitor(workspace_dir=ws)
+    mon.sample_once(probe_temp=False)
+    snap = mon.get_snapshot(include_compatibility=True)
+
+    # 1. Telemetry & specs structure
+    assert "gpu_util_pct" in snap["readings"]
+    assert "vram_used_gb" in snap["readings"]
+    assert "ram_total_gb" in snap["readings"]
+    assert "cpu_util_pct" in snap["readings"]
+    assert "storage" in snap["readings"]
+    assert len(snap["history"]["cpu_util"]) >= 1
+    assert len(snap["compatibility"]) >= 10
+
+    # 2. Model compatibility warnings across simulated GPU tiers (0GB CPU-only, 8GB, 24GB)
+    c_cpu = mon.build_model_compatibility(vram_mb_override=0.0, ram_gb_override=16.0)
+    assert any(x["id"] == "wan22_i2v" and x["status"] == "warning" for x in c_cpu)
+    assert any(x["id"] == "kokoro_tts" and x["status"] == "optimal" for x in c_cpu)
+
+    c_8g = mon.build_model_compatibility(vram_mb_override=8192.0, ram_gb_override=16.0)
+    assert any(x["id"] == "z_image_turbo" and x["status"] == "optimal" for x in c_8g)
+    assert any(x["id"] == "ace_step_music_xl" and x["status"] == "warning" for x in c_8g)
+
+    c_24g = mon.build_model_compatibility(vram_mb_override=24576.0, ram_gb_override=64.0)
+    assert all(x["status"] == "optimal" for x in c_24g)
+
+    # 3. Performance profiles & ComfyUI launch args persistence
+    assert mon.get_comfyui_launch_args(8192) == ["--lowvram", "--reserve-vram", "1.5"]
+    assert mon.get_comfyui_launch_args(24576) == ["--reserve-vram", "2.0"]
+
+    mon.update_profile({"profile": "low_vram"})
+    assert mon.get_comfyui_launch_args(24576) == ["--lowvram", "--reserve-vram", "1.5"]
+    assert mon.settings.auto_free_after_job is True
+
+    mon.update_profile({"profile": "max_performance"})
+    assert mon.get_comfyui_launch_args(24576) == ["--highvram", "--reserve-vram", "1.0"]
+
+    mon_reload = HardwareMonitor(workspace_dir=ws)
+    mon_reload.configure_workspace(ws)
+    assert mon_reload.settings.profile == "max_performance"
+
+    # 4. Real AI job benchmark + Quick hardware benchmark + HTTP APIs
+    mon.record_job_benchmark(model_id="z_image_turbo", kind="image", duration_sec=4.2, steps=8)
+    assert len(mon.get_snapshot(include_compatibility=False)["benchmarks"]["job_runs"]) == 1
+
+    eng = ProjectEngine(workspace_dir=ws)
+    monkeypatch.setattr(web_server, "engine", eng)
+    monkeypatch.setattr(web_server, "hardware_monitor", mon)
+    client = TestClient(web_server.app)
+    token = re.search(r'<meta name="clipforge-token" content="([^"]+)"', client.get("/").text).group(1)
+    hdrs = {"X-ClipForge-Token": token}
+
+    r_live = client.get("/api/hardware/live", headers=hdrs)
+    assert r_live.status_code == 200
+    assert r_live.json()["specs"]["cpu_threads"] >= 1
+
+    r_prof = client.post("/api/hardware/profile", headers=hdrs, json={"profile": "balanced"})
+    assert r_prof.status_code == 200 and r_prof.json()["settings"]["profile"] == "balanced"
+
+    r_free = client.post("/api/hardware/free-memory", headers=hdrs)
+    assert r_free.status_code == 200 and "freed_vram_mb" in r_free.json()["result"]
+
+    r_bench = client.post("/api/hardware/benchmark/run", headers=hdrs)
+    assert r_bench.status_code == 200
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        st_b = client.get("/api/hardware/live", headers=hdrs).json()["benchmarks"]
+        if not st_b["running"] and len(st_b["quick_runs"]) >= 1:
+            break
+        time.sleep(0.25)
+    final_b = client.get("/api/hardware/live", headers=hdrs).json()["benchmarks"]
+    assert len(final_b["quick_runs"]) >= 1
+    assert 10 <= final_b["quick_runs"][0]["score"] <= 100
+
+
+
 
 
 

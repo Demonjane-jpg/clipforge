@@ -2252,12 +2252,17 @@ def ensure_comfyui_running(
         # Reserve explicit VRAM headroom for GGUF dequantization buffers + desktop compositor:
         # ComfyUI's default Linux reserve (400MB) causes 12-14GB GGUFs (LTX-2.3 22B, Qwen-Edit) to OOM on 16GB cards.
         vram_mb = int(gpu.get("vram_mb") or 0)
-        if vram_mb == 0 or vram_mb <= 10240:
-            extra_args = ["--lowvram", "--reserve-vram", "1.5"]
-        elif vram_mb < 22000:
-            extra_args = ["--reserve-vram", "3.0"]
-        else:
-            extra_args = ["--reserve-vram", "2.0"]
+        try:
+            from .hardware_monitor import hardware_monitor
+
+            extra_args = hardware_monitor.get_comfyui_launch_args(vram_mb)
+        except Exception:
+            if vram_mb == 0 or vram_mb <= 10240:
+                extra_args = ["--lowvram", "--reserve-vram", "1.5"]
+            elif vram_mb < 22000:
+                extra_args = ["--reserve-vram", "3.0"]
+            else:
+                extra_args = ["--reserve-vram", "2.0"]
 
     if "--preview-method" not in extra_args:
         extra_args.extend(["--preview-method", "latent2rgb"])
@@ -4961,11 +4966,27 @@ class GenerationJobManager:
             return self._jobs.get(job_id)
 
     def update(self, job_id: str, **kwargs: Any) -> None:
+        completed_info: tuple[str, str, float] | None = None
         with self._lock:
             job = self._jobs.get(job_id)
             if job:
+                prev_status = job.status
                 for k, v in kwargs.items():
                     setattr(job, k, v)
+                if prev_status != "completed" and job.status == "completed":
+                    dur = max(0.05, time.time() - float(getattr(job, "created_at", time.time())))
+                    completed_info = (job.model, job.kind, dur)
+        if completed_info is not None:
+            try:
+                from .hardware_monitor import hardware_monitor
+
+                hardware_monitor.record_job_benchmark(
+                    model_id=completed_info[0],
+                    kind=completed_info[1],
+                    duration_sec=completed_info[2],
+                )
+            except Exception:
+                pass
 
     def cancel(self, job_id: str, base_url: str = COMFYUI_URL) -> bool:
         with self._lock:

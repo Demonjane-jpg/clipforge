@@ -61,6 +61,11 @@ pub enum ApiCommand {
     ClearDownloadHistory,
     RemoveDownloadHistoryItem(String),
     OpenDownloadFolder(String),
+    RefreshHardware,
+    FreeHardwareMemory,
+    UpdateHardwareProfile(Value),
+    RunHardwareBenchmark,
+    ClearHardwareBenchmarks,
     DownloadStarterPack(String),
     SearchCivitai {
         query: String,
@@ -114,6 +119,7 @@ pub enum ApiCommand {
 pub enum ApiEvent {
     StateUpdated(ProjectSummary),
     GenStatusUpdated(GeneratorStatus),
+    HardwareUpdated(HardwareSnapshot),
     SfxCatalogLoaded(Vec<SfxItem>),
     WsConnected(bool),
     Toast { message: String, kind: ToastKind },
@@ -794,6 +800,74 @@ fn execute_command(base: &str, tok: &str, cmd: ApiCommand, tx: &Sender<ApiEvent>
         ApiCommand::OpenDownloadFolder(path) => {
             match post_json_val(base, tok, "/api/downloads/open-folder", &json!({ "path": path }), 15) {
                 Ok(_) => {}
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::RefreshHardware => {
+            if let Ok(v) = get_json_val(base, tok, "/api/hardware/live", 10) {
+                if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(v) {
+                    let _ = tx.send(ApiEvent::HardwareUpdated(hw));
+                }
+            }
+        }
+        ApiCommand::FreeHardwareMemory => {
+            match post_json_val(base, tok, "/api/hardware/free-memory", &json!({}), 20) {
+                Ok(v) => {
+                    let freed = v
+                        .get("result")
+                        .and_then(|r| r.get("freed_vram_mb"))
+                        .and_then(|x| x.as_f64())
+                        .unwrap_or(0.0);
+                    let msg = if freed >= 50.0 {
+                        format!("Freed {:.1} GB VRAM (ComfyUI cache cleared).", freed / 1024.0)
+                    } else {
+                        "Requested ComfyUI VRAM & model cache cleanup.".into()
+                    };
+                    emit_ok(tx, msg);
+                    if let Some(h) = v.get("hardware") {
+                        if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(h.clone()) {
+                            let _ = tx.send(ApiEvent::HardwareUpdated(hw));
+                        }
+                    }
+                }
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::UpdateHardwareProfile(body) => {
+            match post_json_val(base, tok, "/api/hardware/profile", &body, 15) {
+                Ok(v) => {
+                    emit_ok(tx, "Updated performance profile & memory settings.");
+                    if let Some(h) = v.get("hardware") {
+                        if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(h.clone()) {
+                            let _ = tx.send(ApiEvent::HardwareUpdated(hw));
+                        }
+                    }
+                }
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::RunHardwareBenchmark => {
+            match post_json_val(base, tok, "/api/hardware/benchmark/run", &json!({}), 15) {
+                Ok(v) => {
+                    emit_ok(tx, "Running quick hardware benchmark (~4s)...");
+                    if let Some(h) = v.get("hardware") {
+                        if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(h.clone()) {
+                            let _ = tx.send(ApiEvent::HardwareUpdated(hw));
+                        }
+                    }
+                }
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::ClearHardwareBenchmarks => {
+            match post_json_val(base, tok, "/api/hardware/benchmark/clear", &json!({}), 15) {
+                Ok(v) => {
+                    if let Some(h) = v.get("hardware") {
+                        if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(h.clone()) {
+                            let _ = tx.send(ApiEvent::HardwareUpdated(hw));
+                        }
+                    }
+                }
                 Err(e) => emit_err(tx, e),
             }
         }

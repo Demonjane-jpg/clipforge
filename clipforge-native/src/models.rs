@@ -326,7 +326,284 @@ pub struct GeneratorStatus {
     #[serde(default)]
     pub downloads: DownloadsSummary,
     #[serde(default)]
+    pub hardware: HardwareSnapshot,
+    #[serde(default)]
     pub civitai: CivitaiStatus,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HardwareSnapshot {
+    #[serde(default)]
+    pub specs: HardwareSpecs,
+    #[serde(default)]
+    pub readings: HardwareReadings,
+    #[serde(default)]
+    pub history: HardwareHistorySeries,
+    #[serde(default)]
+    pub settings: HardwareProfileSettings,
+    #[serde(default)]
+    pub profiles: Vec<HardwareProfileMeta>,
+    #[serde(default)]
+    pub memory_mgmt: MemoryMgmtStatus,
+    #[serde(default)]
+    pub benchmarks: HardwareBenchmarks,
+    #[serde(default)]
+    pub compatibility: Vec<ModelCompatItem>,
+    #[serde(default)]
+    pub compat_warning_count: usize,
+    #[serde(default)]
+    pub compat_tight_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HardwareSpecs {
+    #[serde(default)]
+    pub gpu_name: String,
+    #[serde(default)]
+    pub gpu_available: bool,
+    #[serde(default)]
+    pub gpu_driver: String,
+    #[serde(default)]
+    pub vram_total_gb: f64,
+    #[serde(default)]
+    pub cpu_name: String,
+    #[serde(default)]
+    pub cpu_threads: usize,
+    #[serde(default)]
+    pub ram_total_gb: f64,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub hardware_tier: String,
+    #[serde(default)]
+    pub recommended_profile: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StorageDriveInfo {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub volume: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub used_gb: f64,
+    #[serde(default)]
+    pub free_gb: f64,
+    #[serde(default)]
+    pub total_gb: f64,
+    #[serde(default)]
+    pub pct: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HardwareReadings {
+    #[serde(default)]
+    pub gpu_util_pct: f64,
+    #[serde(default)]
+    pub vram_used_gb: f64,
+    #[serde(default)]
+    pub vram_total_gb: f64,
+    #[serde(default)]
+    pub vram_used_mb: f64,
+    #[serde(default)]
+    pub vram_total_mb: f64,
+    #[serde(default)]
+    pub vram_pct: f64,
+    #[serde(default)]
+    pub gpu_temp_c: Option<f64>,
+    #[serde(default)]
+    pub gpu_power_w: Option<f64>,
+    #[serde(default)]
+    pub gpu_power_limit_w: Option<f64>,
+    #[serde(default)]
+    pub gpu_fan_pct: Option<f64>,
+    #[serde(default)]
+    pub cpu_util_pct: f64,
+    #[serde(default)]
+    pub cpu_temp_c: Option<f64>,
+    #[serde(default)]
+    pub cpu_temp_source: String,
+    #[serde(default)]
+    pub ram_used_gb: f64,
+    #[serde(default)]
+    pub ram_total_gb: f64,
+    #[serde(default)]
+    pub ram_pct: f64,
+    #[serde(default)]
+    pub storage: Vec<StorageDriveInfo>,
+    #[serde(default)]
+    pub timestamp: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HardwareHistorySeries {
+    #[serde(default)]
+    pub gpu_util: Vec<f32>,
+    #[serde(default)]
+    pub vram_pct: Vec<f32>,
+    #[serde(default)]
+    pub cpu_util: Vec<f32>,
+    #[serde(default)]
+    pub ram_pct: Vec<f32>,
+    #[serde(default)]
+    pub gpu_temp: Vec<f32>,
+    #[serde(default)]
+    pub gpu_power: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HardwareProfileSettings {
+    #[serde(default = "default_auto_str")]
+    pub profile: String,
+    #[serde(default = "default_auto_str")]
+    pub vram_mode: String,
+    #[serde(default = "default_reserve_gb")]
+    pub reserve_vram_gb: f64,
+    #[serde(default)]
+    pub auto_free_after_job: bool,
+    #[serde(default = "default_free_pct")]
+    pub auto_free_vram_pct: f64,
+    #[serde(default)]
+    pub auto_free_idle_sec: u64,
+}
+
+fn default_auto_str() -> String { "auto".into() }
+fn default_reserve_gb() -> f64 { 2.0 }
+fn default_free_pct() -> f64 { 92.0 }
+
+impl Default for HardwareProfileSettings {
+    fn default() -> Self {
+        Self {
+            profile: "auto".into(),
+            vram_mode: "auto".into(),
+            reserve_vram_gb: 2.0,
+            auto_free_after_job: false,
+            auto_free_vram_pct: 92.0,
+            auto_free_idle_sec: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HardwareProfileMeta {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MemoryFreeResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub before_vram_mb: f64,
+    #[serde(default)]
+    pub after_vram_mb: f64,
+    #[serde(default)]
+    pub freed_vram_mb: f64,
+    #[serde(default)]
+    pub timestamp: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MemoryMgmtStatus {
+    #[serde(default)]
+    pub free_count: usize,
+    #[serde(default)]
+    pub last_free: Option<MemoryFreeResult>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct QuickBenchmarkRun {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub timestamp: f64,
+    #[serde(default)]
+    pub score: u32,
+    #[serde(default)]
+    pub rating: String,
+    #[serde(default)]
+    pub gpu_name: String,
+    #[serde(default)]
+    pub vram_gb: f64,
+    #[serde(default)]
+    pub cpu_hash_mbps: f64,
+    #[serde(default)]
+    pub ram_bandwidth_gbps: f64,
+    #[serde(default)]
+    pub storage_write_mbps: f64,
+    #[serde(default)]
+    pub storage_read_mbps: f64,
+    #[serde(default)]
+    pub encode_fps: f64,
+    #[serde(default)]
+    pub encode_codec: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct JobBenchmarkEntry {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub model_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub duration_sec: f64,
+    #[serde(default)]
+    pub vram_used_mb: f64,
+    #[serde(default)]
+    pub gpu_temp_c: Option<f64>,
+    #[serde(default)]
+    pub gpu_power_w: Option<f64>,
+    #[serde(default)]
+    pub timestamp: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HardwareBenchmarks {
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub pct: f64,
+    #[serde(default)]
+    pub quick_runs: Vec<QuickBenchmarkRun>,
+    #[serde(default)]
+    pub job_runs: Vec<JobBenchmarkEntry>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ModelCompatItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub disk_gb: f64,
+    #[serde(default)]
+    pub est_vram_gb: f64,
+    #[serde(default)]
+    pub est_ram_gb: f64,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub warning: Option<String>,
+    #[serde(default)]
+    pub recommended_alt: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
