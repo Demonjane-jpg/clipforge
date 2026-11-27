@@ -72,7 +72,7 @@
         <div id="downloadsDetailPanel" class="downloads-popover downloads-detail-panel hidden" role="dialog" aria-label="Downloads breakdown">
           <div class="downloads-detail-header">
             <div class="downloads-detail-title-wrap">
-              <span class="downloads-detail-title">⬇ Downloads &amp; Installs</span>
+              <span class="downloads-detail-title">⬇ Download Manager</span>
               <span id="downloadsDetailStatusPill" class="downloads-status-pill">Idle</span>
             </div>
             <div class="downloads-detail-header-actions">
@@ -81,35 +81,120 @@
             </div>
           </div>
 
-          <div id="downloadsOverallCard" class="downloads-overall-card hidden">
-            <div class="downloads-overall-top">
-              <span>Overall Progress</span>
-              <span id="downloadsOverallPct" class="downloads-overall-pct">0%</span>
-            </div>
-            <div class="downloads-progress-track">
-              <div id="downloadsOverallBar" class="downloads-progress-fill" style="width:0%"></div>
-            </div>
-            <div class="downloads-metrics-grid">
-              <div class="downloads-metric-tile">
-                <div class="downloads-metric-label">SPEED</div>
-                <div id="downloadsMetricSpeed" class="downloads-metric-val speed">—</div>
-              </div>
-              <div class="downloads-metric-tile">
-                <div class="downloads-metric-label">EST. TIME</div>
-                <div id="downloadsMetricEta" class="downloads-metric-val eta">—</div>
-              </div>
-              <div class="downloads-metric-tile">
-                <div class="downloads-metric-label">DOWNLOADED</div>
-                <div id="downloadsMetricDone" class="downloads-metric-val done">0 B</div>
-              </div>
-              <div class="downloads-metric-tile">
-                <div class="downloads-metric-label">REMAINING</div>
-                <div id="downloadsMetricLeft" class="downloads-metric-val left">0 B</div>
-              </div>
-            </div>
+          <div id="downloadsShutdownBanner" class="downloads-alert-banner danger hidden">
+            <span id="downloadsShutdownText">⏻ Shutting down computer in 60s…</span>
+            <button id="btnCancelShutdown" class="btn btn-danger btn-xs" type="button">Cancel Shutdown</button>
           </div>
 
-          <div id="downloadsItemsList" class="downloads-items-list"></div>
+          <div id="downloadsDiskBanner" class="downloads-alert-banner warn hidden"></div>
+
+          <div class="downloads-tabs" role="tablist">
+            <button id="dlTabQueue" class="downloads-tab-btn active" type="button" data-dltab="queue">⬇ Queue</button>
+            <button id="dlTabHistory" class="downloads-tab-btn" type="button" data-dltab="history">History</button>
+            <button id="dlTabSettings" class="downloads-tab-btn" type="button" data-dltab="settings">⚙ Settings</button>
+          </div>
+
+          <!-- TAB 1: Queue -->
+          <div id="downloadsPaneQueue" class="downloads-pane">
+            <div id="downloadsOverallCard" class="downloads-overall-card hidden">
+              <div class="downloads-overall-top">
+                <span>Overall Progress <span id="downloadsCapBadge" class="downloads-mini-tag paused hidden"></span></span>
+                <span id="downloadsOverallPct" class="downloads-overall-pct">0%</span>
+              </div>
+              <div class="downloads-progress-track">
+                <div id="downloadsOverallBar" class="downloads-progress-fill" style="width:0%"></div>
+              </div>
+              <div class="downloads-metrics-grid">
+                <div class="downloads-metric-tile">
+                  <div class="downloads-metric-label">SPEED</div>
+                  <div id="downloadsMetricSpeed" class="downloads-metric-val speed">—</div>
+                </div>
+                <div class="downloads-metric-tile">
+                  <div class="downloads-metric-label">EST. TIME</div>
+                  <div id="downloadsMetricEta" class="downloads-metric-val eta">—</div>
+                </div>
+                <div class="downloads-metric-tile">
+                  <div class="downloads-metric-label">DOWNLOADED</div>
+                  <div id="downloadsMetricDone" class="downloads-metric-val done">0 B</div>
+                </div>
+                <div class="downloads-metric-tile">
+                  <div class="downloads-metric-label">REMAINING</div>
+                  <div id="downloadsMetricLeft" class="downloads-metric-val left">0 B</div>
+                </div>
+              </div>
+              <div class="downloads-bulk-row">
+                <div class="downloads-bulk-btns">
+                  <button id="btnPauseAllDownloads" class="btn btn-ghost btn-xs hidden" type="button">⏸ Pause All</button>
+                  <button id="btnResumeAllDownloads" class="btn btn-secondary btn-xs hidden" type="button">▶ Resume All</button>
+                </div>
+                <label class="downloads-shutdown-toggle" title="Arms a cancelable 60-second shutdown timer once all downloads succeed">
+                  <input id="chkQueueShutdown" type="checkbox" />
+                  <span>⏻ Shut down when done</span>
+                </label>
+              </div>
+            </div>
+
+            <div id="downloadsItemsList" class="downloads-items-list"></div>
+          </div>
+
+          <!-- TAB 2: History -->
+          <div id="downloadsPaneHistory" class="downloads-pane hidden">
+            <div class="downloads-history-bar">
+              <span id="downloadsHistoryCount" class="downloads-footer-ready">0 completed</span>
+              <button id="btnClearDownloadHistory" class="btn btn-ghost btn-xs hidden" type="button">🗑 Clear History</button>
+            </div>
+            <div id="downloadsHistoryList" class="downloads-items-list"></div>
+          </div>
+
+          <!-- TAB 3: Settings -->
+          <div id="downloadsPaneSettings" class="downloads-pane hidden">
+            <div class="downloads-settings-group">
+              <div class="downloads-settings-title">Download Speed Limit (MB/s)</div>
+              <div class="downloads-chip-row" id="dlSpeedPresetRow">
+                <button type="button" class="btn btn-ghost btn-xs" data-speed="0">Unlimited</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-speed="5">5 MB/s</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-speed="15">15 MB/s</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-speed="50">50 MB/s</button>
+              </div>
+              <div class="downloads-input-inline">
+                <input id="inputDlSpeedLimit" type="number" min="0" step="1" value="0" placeholder="0 = unlimited" />
+                <button id="btnSaveDlSpeedLimit" class="btn btn-secondary btn-xs" type="button">Apply</button>
+              </div>
+            </div>
+
+            <div class="downloads-settings-group">
+              <div class="downloads-settings-row">
+                <span class="downloads-settings-title">Simultaneous Downloads</span>
+                <div class="downloads-chip-row" id="dlConcurrentRow">
+                  <button type="button" class="btn btn-ghost btn-xs" data-conc="1">1</button>
+                  <button type="button" class="btn btn-ghost btn-xs" data-conc="2">2</button>
+                  <button type="button" class="btn btn-ghost btn-xs" data-conc="3">3</button>
+                  <button type="button" class="btn btn-ghost btn-xs" data-conc="4">4</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="downloads-settings-group">
+              <div class="downloads-settings-row">
+                <span class="downloads-settings-title">Download Destination</span>
+                <span id="dlSettingsFreeText" class="downloads-footer-ready"></span>
+              </div>
+              <div class="downloads-input-inline">
+                <input id="inputDlDestDir" type="text" placeholder="Default (ComfyUI models folder)" />
+                <button id="btnSaveDlDestDir" class="btn btn-secondary btn-xs" type="button">Save</button>
+                <button id="btnResetDlDestDir" class="btn btn-ghost btn-xs" type="button">Reset</button>
+              </div>
+            </div>
+
+            <div class="downloads-settings-group downloads-checks">
+              <label><input id="chkDlVerify" type="checkbox" checked /> <span>Verify file integrity (SHA-256 + format)</span></label>
+              <label><input id="chkDlAutoDeps" type="checkbox" checked /> <span>Auto-install missing companion dependencies</span></label>
+              <label><input id="chkDlAutoRetry" type="checkbox" checked /> <span>Auto-retry after internet disconnection</span></label>
+              <label><input id="chkDlAutoResume" type="checkbox" checked /> <span>Resume unfinished queue after restart</span></label>
+              <label><input id="chkDlNotify" type="checkbox" checked /> <span>Desktop notifications on finish / error</span></label>
+              <label class="warn-check"><input id="chkSettingsShutdown" type="checkbox" /> <span>⏻ Shut down PC after all tasks finish (this session)</span></label>
+            </div>
+          </div>
 
           <div class="downloads-detail-footer">
             <button id="btnDownloadsOpenModels" class="btn btn-secondary btn-xs" type="button">📦 Models &amp; Packs</button>

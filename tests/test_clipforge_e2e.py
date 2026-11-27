@@ -1528,6 +1528,201 @@ def test_unified_downloads_summary_and_clear_finished(tmp_path: Path, monkeypatc
     assert len(r_clr.json()["downloads"]["items"]) == 2
 
 
+def test_full_download_manager_capabilities(tmp_path: Path, monkeypatch) -> None:
+    """Verify all 15 Download Manager features: verification, extraction, speed limit, concurrency,
+    priority reorder, pause/resume/cancel/retry, persistence, auto-deps, disconnect retry,
+    disk warnings, custom destination YAML, history, logs, notifications, and safe shutdown."""
+    import hashlib
+    import struct
+    import time
+    import zipfile
+    import httpx
+    from clipforge import download_center as dc_mod
+
+    ws = tmp_path / "ws_dl_full"
+    comfy = tmp_path / "comfy_default"
+    custom_dest = tmp_path / "custom_models_drive"
+    (comfy / "models").mkdir(parents=True, exist_ok=True)
+
+    # 1. File integrity verification: valid safetensors + SHA-256, GGUF magic, HTML rejection, bad hash rejection
+    hdr_json = json.dumps({"__metadata__": {"format": "pt"}}).encode("utf-8")
+    valid_st_bytes = struct.pack("<Q", len(hdr_json)) + hdr_json + b"\x00" * 64
+    st_file = tmp_path / "good.safetensors"
+    st_file.write_bytes(valid_st_bytes)
+    st_sha = hashlib.sha256(valid_st_bytes).hexdigest()
+
+    ok, algo, _det, digest = dc_mod.verify_downloaded_file(st_file, expected_size=len(valid_st_bytes), expected_sha256=st_sha)
+    assert ok and algo == "sha256" and digest == st_sha
+
+    ok_bad, _, err_bad, _ = dc_mod.verify_downloaded_file(st_file, expected_sha256="0" * 64)
+    assert not ok_bad and "SHA-256 mismatch" in err_bad
+
+    gguf_file = tmp_path / "model.gguf"
+    gguf_file.write_bytes(b"GGUF" + b"\x00" * 32)
+    ok_gg, _, _, _ = dc_mod.verify_downloaded_file(gguf_file)
+    assert ok_gg
+
+    html_fake = tmp_path / "corrupt.safetensors"
+    html_fake.write_bytes(b"<!DOCTYPE html><html><body>404</body></html>")
+    ok_html, _, err_html, _ = dc_mod.verify_downloaded_file(html_fake)
+    assert not ok_html and "HTML" in err_html
+
+    # 2. Safe archive extraction + Zip-Slip protection
+    good_zip = tmp_path / "pack.zip"
+    with zipfile.ZipFile(good_zip, "w") as zf:
+        zf.writestr("nested/hello.txt", "clipforge-ok")
+    ext_dir = tmp_path / "extracted"
+    extracted = dc_mod.extract_archive_safe(good_zip, ext_dir)
+    assert len(extracted) == 1 and (ext_dir / "nested" / "hello.txt").read_text() == "clipforge-ok"
+
+    evil_zip = tmp_path / "evil.zip"
+    with zipfile.ZipFile(evil_zip, "w") as zf:
+        zf.writestr("../escape.txt", "bad")
+    with pytest.raises(ValueError, match="Unsafe archive entry"):
+        dc_mod.extract_archive_safe(evil_zip, ext_dir)
+
+    # 3. TokenBucketLimiter speed throttling
+    limiter = dc_mod.TokenBucketLimiter(limit_mbps=0.5)  # 512 KB/s
+    limiter._tokens = 0.0
+    t0 = time.perf_counter()
+    limiter.consume(128 * 1024)  # ~0.25s
+    elapsed = time.perf_counter() - t0
+    assert elapsed >= 0.12
+
+    # 4. DownloadCenter settings, custom destination ComfyUI YAML, priority reorder, pause/resume/cancel/retry,
+    #    persistence across restart, disconnect auto-retry, notifications, and safe shutdown countdown
+    notifs: list[tuple[str, str]] = []
+    shutdown_called = {"count": 0}
+
+    center = dc_mod.DownloadCenter(
+        workspace_dir=ws,
+        default_comfy_dir=comfy,
+        shutdown_executor=lambda: (shutdown_called.__setitem__("count", shutdown_called["count"] + 1) or True),
+        notifier=lambda t, m: notifs.append((t, m)),
+    )
+    # Pause scheduler while testing deterministic queue state transitions
+    center._stop_scheduler = True
+
+    updated = center.update_settings(
+        {
+            "speed_limit_mbps": 12.5,
+            "max_concurrent": 1,
+            "custom_destination": str(custom_dest),
+            "auto_install_dependencies": True,
+            "desktop_notifications": True,
+            "auto_retry_on_disconnect": True,
+            "auto_resume_on_startup": True,
+            "verify_integrity": True,
+        }
+    )
+    assert updated["speed_limit_mbps"] == 12.5
+    assert updated["max_concurrent"] == 1
+    assert center.extra_model_paths_file.exists()
+    assert "clipforge_custom:" in center.extra_model_paths_file.read_text(encoding="utf-8")
+
+    # Seed 3 paused/queued tasks & verify priority reordering
+    t1 = dc_mod.DownloadTask(id="task_a", kind="model", name="Model A", priority=10, status="queued", total_bytes=1000)
+    t2 = dc_mod.DownloadTask(id="task_b", kind="model", name="Model B", priority=20, status="queued", total_bytes=2000)
+    t3 = dc_mod.DownloadTask(id="task_c", kind="model", name="Model C", priority=30, status="queued", total_bytes=3000)
+    center._tasks = {"task_a": t1, "task_b": t2, "task_c": t3}
+
+    order = center.reorder(task_id="task_c", direction="top")
+    assert order[0] == "task_c"
+    order2 = center.reorder(task_id="task_c", direction="down")
+    assert order2[1] == "task_c"
+
+    # Pause -> Resume -> Cancel -> Retry
+    assert center.pause("task_a")
+    assert center._tasks["task_a"].status == "paused"
+    assert center.resume("task_a")
+    assert center._tasks["task_a"].status == "queued"
+    assert center.cancel("task_b", delete_partial=True)
+    assert center._tasks["task_b"].status == "canceled"
+    assert center.retry("task_b")
+    assert center._tasks["task_b"].status == "queued"
+
+    # Auto-retry after internet disconnect
+    center._handle_task_exception(center._tasks["task_a"], httpx.ConnectError("network down"))
+    assert center._tasks["task_a"].status == "retrying"
+    assert center._tasks["task_a"].retry_count == 1
+    assert any("Network error" in lg["message"] for lg in center._tasks["task_a"].logs)
+
+    # Automatic companion dependency installation for CivitAI model
+    center.enqueue_civitai(
+        version_id=12345,
+        download_url="https://civitai.com/api/download/models/12345",
+        filename="zenith_zit.safetensors",
+        name="Zenith ZiT",
+        model_type="Checkpoint",
+        base_model="ZImageTurbo",
+        size_mb=500.0,
+    )
+    assert "dep_z_image_turbo" in center._tasks
+    assert center._tasks["dep_z_image_turbo"].dependency_for == "civitai_12345"
+
+    # Completion -> History + Notification + Safe Shutdown Countdown + Cancel
+    center.set_shutdown(enabled=True)
+    for tid in list(center._tasks.keys()):
+        if tid != "task_c":
+            center._tasks[tid].status = "completed"
+    center._record_completion_locked(center._tasks["task_c"], [str(custom_dest / "models" / "c.safetensors")])
+    center._maybe_arm_shutdown_locked()
+    summary_armed = center.get_summary()
+    assert summary_armed["shutdown"]["countdown_active"] is True
+    assert len(summary_armed["history"]) == 1
+    assert len(notifs) >= 1
+
+    # Cancel shutdown countdown cleanly
+    shut_after = center.set_shutdown(enabled=False, cancel_countdown=True)
+    assert shut_after["countdown_active"] is False and shut_after["enabled"] is False
+    assert shutdown_called["count"] == 0
+
+    # Disk space warning check
+    monkeypatch.setattr(
+        dc_mod.shutil,
+        "disk_usage",
+        lambda _p: type("U", (), {"free": 1 * 1024**3, "total": 100 * 1024**3, "used": 99 * 1024**3})(),
+    )
+    center._tasks["task_disk"] = dc_mod.DownloadTask(
+        id="task_disk", kind="model", name="Huge Model", status="queued", total_bytes=8 * 1024**3
+    )
+    disk = center.get_disk_info()
+    assert disk["low_space"] is True and disk["insufficient_space"] is True and disk["warning_message"]
+
+    # Persistence across restart (settings + queue + history restored; shutdown NEVER persisted)
+    center.set_shutdown(enabled=True)
+    center.persist_now()
+    center2 = dc_mod.DownloadCenter(workspace_dir=ws, default_comfy_dir=comfy)
+    center2._stop_scheduler = True
+    restored = center2.restore_from_disk()
+    assert restored >= 1
+    assert center2.settings.speed_limit_mbps == 12.5
+    assert center2.settings.max_concurrent == 1
+    assert len(center2._history) == 1
+    assert center2.get_summary()["shutdown"]["enabled"] is False
+
+    # HTTP API smoke test for new /api/downloads/* endpoints
+    eng = ProjectEngine(workspace_dir=ws)
+    monkeypatch.setattr(web_server, "engine", eng)
+    monkeypatch.setattr(web_server, "download_center", center2)
+    client = TestClient(web_server.app)
+    token = re.search(r'<meta name="clipforge-token" content="([^"]+)"', client.get("/").text).group(1)
+    hdrs = {"X-ClipForge-Token": token}
+
+    r_get = client.get("/api/downloads/settings", headers=hdrs)
+    assert r_get.status_code == 200 and r_get.json()["settings"]["max_concurrent"] == 1
+
+    r_set = client.post("/api/downloads/settings", headers=hdrs, json={"max_concurrent": 3, "speed_limit_mbps": 0})
+    assert r_set.status_code == 200 and r_set.json()["settings"]["max_concurrent"] == 3
+
+    r_shut = client.post("/api/downloads/shutdown", headers=hdrs, json={"enabled": True})
+    assert r_shut.status_code == 200 and r_shut.json()["shutdown"]["enabled"] is True
+
+    r_hist = client.post("/api/downloads/history/clear", headers=hdrs)
+    assert r_hist.status_code == 200 and r_hist.json()["cleared"] == 1
+
+
+
 
 
 

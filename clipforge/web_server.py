@@ -42,6 +42,7 @@ from .director import (
     plan_speech_from_idea,
     plan_storyboard_beats_local,
 )
+from .download_center import download_center, open_folder_in_explorer
 from .engine import ProjectEngine
 from .face_swapper import swap_faces_in_image
 from .generator import (
@@ -258,11 +259,14 @@ async def _watch_project_file() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    download_center.configure_workspace(engine.workspace_dir, COMFYUI_DIR)
+    await asyncio.to_thread(download_center.restore_from_disk)
     watcher_task = asyncio.create_task(_watch_project_file())
     try:
         yield
     finally:
         watcher_task.cancel()
+        download_center.persist_now()
 
 
 app = FastAPI(title="ClipForge Video Editor", lifespan=lifespan)
@@ -485,6 +489,38 @@ class CivitaiInstallRequest(BaseModel):
     target_subdir: str | None = None
     trained_words: list[str] | None = None
     size_mb: float = 0.0
+    sha256: str | None = None
+
+
+class DownloadCancelRequest(BaseModel):
+    delete_partial: bool = True
+
+
+class DownloadReorderRequest(BaseModel):
+    task_id: str | None = None
+    direction: str | None = None  # "up" | "down" | "top" | "bottom"
+    ordered_ids: list[str] | None = None
+
+
+class DownloadSettingsRequest(BaseModel):
+    speed_limit_mbps: float | None = None
+    max_concurrent: int | None = None
+    custom_destination: str | None = None
+    auto_install_dependencies: bool | None = None
+    desktop_notifications: bool | None = None
+    auto_retry_on_disconnect: bool | None = None
+    auto_resume_on_startup: bool | None = None
+    verify_integrity: bool | None = None
+    disk_warning_gb: float | None = None
+
+
+class DownloadShutdownRequest(BaseModel):
+    enabled: bool | None = None
+    cancel_countdown: bool = False
+
+
+class DownloadOpenFolderRequest(BaseModel):
+    path: str
 
 
 class CivitaiApiKeyRequest(BaseModel):
@@ -1612,7 +1648,8 @@ async def api_director_status(endpoint: str | None = None) -> dict[str, Any]:
 @app.post("/api/director/pull")
 async def api_director_pull(req: DirectorPullRequest) -> dict[str, Any]:
     try:
-        st = await asyncio.to_thread(ollama_pull_manager.start_pull, req.model_tag, req.endpoint)
+        download_center.configure_workspace(engine.workspace_dir, COMFYUI_DIR)
+        st = await asyncio.to_thread(download_center.enqueue_ollama, req.model_tag, req.endpoint)
         return {"pull": st}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -1946,6 +1983,7 @@ async def api_list_checkpoints() -> dict[str, Any]:
 
 @app.post("/api/starter-pack/{pack_id}/download")
 async def api_download_starter_pack(pack_id: str) -> dict[str, Any]:
+    download_center.configure_workspace(engine.workspace_dir, COMFYUI_DIR)
     packs = await asyncio.to_thread(get_starter_packs, COMFYUI_DIR)
     pack = next((p for p in packs if p["id"] == pack_id), None)
     if not pack:
@@ -1954,7 +1992,7 @@ async def api_download_starter_pack(pack_id: str) -> dict[str, Any]:
     started: list[str] = []
     for mid in pack["model_ids"]:
         if mid in MODEL_SPECS and not avail.get(mid, {}).get("ready"):
-            await asyncio.to_thread(download_manager.start_download, mid)
+            await asyncio.to_thread(download_center.enqueue_model, mid)
             started.append(mid)
     return {
         "pack_id": pack_id,
@@ -1964,12 +2002,21 @@ async def api_download_starter_pack(pack_id: str) -> dict[str, Any]:
     }
 
 
+def _merged_civitai_downloads() -> list[dict[str, Any]]:
+    out = download_center.list_civitai_downloads()
+    seen = {d["download_id"] for d in out}
+    for d in civitai_download_manager.list_downloads():
+        if d.get("download_id") not in seen:
+            out.append(d)
+    return out
+
+
 @app.get("/api/civitai/status")
 async def api_civitai_status() -> dict[str, Any]:
     key_st = await asyncio.to_thread(get_civitai_key_status, engine.workspace_dir)
     return {
         **key_st,
-        "downloads": civitai_download_manager.list_downloads(),
+        "downloads": _merged_civitai_downloads(),
         "curated": CURATED_CIVITAI_PICKS,
     }
 
@@ -2011,9 +2058,10 @@ async def api_civitai_inspect(req: CivitaiInspectRequest) -> dict[str, Any]:
 @app.post("/api/civitai/install")
 async def api_civitai_install(req: CivitaiInstallRequest) -> dict[str, Any]:
     try:
+        download_center.configure_workspace(engine.workspace_dir, COMFYUI_DIR)
         key = await asyncio.to_thread(load_civitai_api_key, engine.workspace_dir)
         dl = await asyncio.to_thread(
-            civitai_download_manager.start_install,
+            download_center.enqueue_civitai,
             version_id=req.version_id,
             url_or_id=req.url_or_id,
             download_url=req.download_url,
@@ -2024,18 +2072,21 @@ async def api_civitai_install(req: CivitaiInstallRequest) -> dict[str, Any]:
             target_subdir=req.target_subdir,
             trained_words=req.trained_words,
             size_mb=req.size_mb,
+            sha256=req.sha256,
             api_key=key,
             triggers_file=_lora_triggers_file(),
         )
-        return {"download": dl, "downloads": civitai_download_manager.list_downloads()}
+        return {"download": dl, "downloads": _merged_civitai_downloads()}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 @app.post("/api/civitai/cancel/{download_id}")
 async def api_civitai_cancel(download_id: str) -> dict[str, Any]:
-    ok = await asyncio.to_thread(civitai_download_manager.cancel, download_id)
-    return {"download_id": download_id, "canceled": ok, "downloads": civitai_download_manager.list_downloads()}
+    ok = await asyncio.to_thread(download_center.pause, download_id) or await asyncio.to_thread(
+        civitai_download_manager.cancel, download_id
+    )
+    return {"download_id": download_id, "canceled": ok, "downloads": _merged_civitai_downloads()}
 
 
 @app.post("/api/loras/trigger")
@@ -2070,8 +2121,9 @@ async def api_upload_lora(file: UploadFile = File(...)) -> dict[str, Any]:
 
 
 def _build_downloads_summary() -> dict[str, Any]:
-    """Aggregate all active & recent model, starter-pack, CivitAI, and Ollama downloads with speed/ETA/bytes."""
-    items: list[dict[str, Any]] = []
+    """Aggregate all active, queued, paused, retrying, and recent downloads via DownloadCenter + legacy managers."""
+    download_center.configure_workspace(engine.workspace_dir, COMFYUI_DIR)
+    legacy_items: list[dict[str, Any]] = []
 
     for md in download_manager.list_downloads():
         model_id = str(md.get("model_id") or "")
@@ -2086,13 +2138,17 @@ def _build_downloads_summary() -> dict[str, Any]:
             subtitle = f"{f_tot} file{'s' if f_tot != 1 else ''} installed" if f_tot > 0 else "Installed"
         elif status == "canceled":
             subtitle = "Paused (.part saved for resume)"
-        items.append(
+        legacy_items.append(
             {
                 "id": model_id,
                 "kind": "model",
                 "name": str(md.get("display_name") or model_id),
                 "subtitle": subtitle,
+                "priority": 100,
                 "status": status,
+                "stage": "done" if status == "completed" else ("downloading" if status == "downloading" else "queued"),
+                "stage_pct": float(md.get("pct") or 0.0),
+                "stage_detail": subtitle,
                 "downloaded_bytes": int(md.get("downloaded_bytes") or 0),
                 "total_bytes": int(md.get("total_bytes") or 0),
                 "remaining_bytes": int(md.get("remaining_bytes") or 0),
@@ -2102,10 +2158,22 @@ def _build_downloads_summary() -> dict[str, Any]:
                 "file_index": f_idx,
                 "total_files": f_tot,
                 "current_file": cur_file,
+                "destination_dir": str(COMFYUI_DIR),
+                "dest_paths": [],
+                "verified": status == "completed",
+                "checksum_algo": "",
+                "checksum_value": None,
+                "retry_count": 0,
+                "max_retries": 8,
+                "next_retry_in_sec": None,
+                "dependency_for": None,
+                "can_pause": status == "downloading",
+                "can_resume": False,
                 "can_cancel": status == "downloading",
                 "can_retry": status in ("canceled", "failed"),
                 "updated_at": float(md.get("updated_at") or 0.0),
                 "error": md.get("error"),
+                "logs": [],
             }
         )
 
@@ -2117,13 +2185,17 @@ def _build_downloads_summary() -> dict[str, Any]:
         subtitle = f"{fname} → {sub}" if (fname and sub) else fname
         if status == "canceled":
             subtitle = f"Paused · {fname}" if fname else "Paused"
-        items.append(
+        legacy_items.append(
             {
                 "id": dl_id,
                 "kind": "civitai",
                 "name": str(cd.get("name") or fname or dl_id),
                 "subtitle": subtitle,
+                "priority": 100,
                 "status": status,
+                "stage": "done" if status == "completed" else ("downloading" if status == "downloading" else "queued"),
+                "stage_pct": float(cd.get("pct") or 0.0),
+                "stage_detail": subtitle,
                 "downloaded_bytes": int(cd.get("downloaded_bytes") or 0),
                 "total_bytes": int(cd.get("total_bytes") or 0),
                 "remaining_bytes": int(cd.get("remaining_bytes") or 0),
@@ -2133,10 +2205,22 @@ def _build_downloads_summary() -> dict[str, Any]:
                 "file_index": 1,
                 "total_files": 1,
                 "current_file": fname,
+                "destination_dir": str(COMFYUI_DIR),
+                "dest_paths": [str(cd.get("dest_path") or "")] if cd.get("dest_path") else [],
+                "verified": status == "completed",
+                "checksum_algo": "",
+                "checksum_value": None,
+                "retry_count": 0,
+                "max_retries": 8,
+                "next_retry_in_sec": None,
+                "dependency_for": None,
+                "can_pause": status == "downloading",
+                "can_resume": False,
                 "can_cancel": status == "downloading",
                 "can_retry": False,
                 "updated_at": float(cd.get("updated_at") or 0.0),
                 "error": cd.get("error"),
+                "logs": [],
             }
         )
 
@@ -2144,13 +2228,17 @@ def _build_downloads_summary() -> dict[str, Any]:
     o_raw_status = str(ollama_st.get("status") or "idle")
     if o_raw_status != "idle" and ollama_st.get("model"):
         o_status = "downloading" if o_raw_status == "pulling" else o_raw_status
-        items.append(
+        legacy_items.append(
             {
                 "id": f"ollama:{ollama_st['model']}",
                 "kind": "ollama",
                 "name": f"AI Director ({ollama_st['model']})",
                 "subtitle": str(ollama_st.get("message") or ""),
+                "priority": 100,
                 "status": o_status,
+                "stage": "done" if o_status == "completed" else "downloading",
+                "stage_pct": float(ollama_st.get("pct") or 0.0),
+                "stage_detail": str(ollama_st.get("message") or ""),
                 "downloaded_bytes": int(ollama_st.get("downloaded_bytes") or 0),
                 "total_bytes": int(ollama_st.get("total_bytes") or 0),
                 "remaining_bytes": int(ollama_st.get("remaining_bytes") or 0),
@@ -2160,56 +2248,26 @@ def _build_downloads_summary() -> dict[str, Any]:
                 "file_index": 1,
                 "total_files": 1,
                 "current_file": str(ollama_st.get("model") or ""),
+                "destination_dir": "",
+                "dest_paths": [],
+                "verified": o_status == "completed",
+                "checksum_algo": "",
+                "checksum_value": None,
+                "retry_count": 0,
+                "max_retries": 8,
+                "next_retry_in_sec": None,
+                "dependency_for": None,
+                "can_pause": False,
+                "can_resume": False,
                 "can_cancel": False,
                 "can_retry": False,
                 "updated_at": float(ollama_st.get("updated_at") or 0.0),
                 "error": ollama_st.get("error"),
+                "logs": [],
             }
         )
 
-    rank = {"downloading": 0, "failed": 1, "canceled": 2, "completed": 3}
-    items.sort(key=lambda x: (rank.get(x["status"], 9), -float(x.get("updated_at") or 0.0), x["name"].lower()))
-
-    active = [i for i in items if i["status"] == "downloading"]
-    completed_cnt = sum(1 for i in items if i["status"] == "completed")
-    failed_cnt = sum(1 for i in items if i["status"] == "failed")
-    canceled_cnt = sum(1 for i in items if i["status"] == "canceled")
-
-    if active:
-        tot_bytes = sum(i["total_bytes"] for i in active)
-        done_bytes = sum(i["downloaded_bytes"] for i in active)
-        rem_bytes = sum(i["remaining_bytes"] for i in active)
-        comb_speed = round(sum(i["speed_mbps"] for i in active), 2)
-        if tot_bytes > 0:
-            overall_pct = round(min(100.0, (done_bytes / tot_bytes) * 100.0), 1)
-        else:
-            overall_pct = round(sum(i["pct"] for i in active) / len(active), 1)
-        overall_eta: float | None = (
-            round(rem_bytes / (comb_speed * 1024.0 * 1024.0), 1)
-            if comb_speed > 0.01 and rem_bytes > 0
-            else None
-        )
-    else:
-        tot_bytes = sum(i["total_bytes"] for i in items)
-        done_bytes = sum(i["downloaded_bytes"] for i in items)
-        rem_bytes = sum(i["remaining_bytes"] for i in items)
-        comb_speed = 0.0
-        overall_pct = 100.0 if (completed_cnt > 0 and failed_cnt == 0 and canceled_cnt == 0) else 0.0
-        overall_eta = 0.0 if (completed_cnt > 0 and failed_cnt == 0 and canceled_cnt == 0) else None
-
-    return {
-        "active_count": len(active),
-        "completed_count": completed_cnt,
-        "failed_count": failed_cnt,
-        "canceled_count": canceled_cnt,
-        "total_bytes": tot_bytes,
-        "downloaded_bytes": done_bytes,
-        "remaining_bytes": rem_bytes,
-        "pct": overall_pct,
-        "speed_mbps": comb_speed,
-        "eta_sec": overall_eta,
-        "items": items,
-    }
+    return download_center.get_summary(extra_items=legacy_items)
 
 
 @app.get("/api/downloads")
@@ -2220,7 +2278,8 @@ async def api_downloads_status() -> dict[str, Any]:
 @app.post("/api/downloads/clear-finished")
 async def api_downloads_clear_finished() -> dict[str, Any]:
     cleared = (
-        await asyncio.to_thread(download_manager.clear_finished)
+        await asyncio.to_thread(download_center.clear_finished)
+        + await asyncio.to_thread(download_manager.clear_finished)
         + await asyncio.to_thread(civitai_download_manager.clear_finished)
         + await asyncio.to_thread(ollama_pull_manager.clear_finished)
     )
@@ -2228,6 +2287,141 @@ async def api_downloads_clear_finished() -> dict[str, Any]:
         "cleared": cleared,
         "downloads": await asyncio.to_thread(_build_downloads_summary),
     }
+
+
+@app.post("/api/downloads/{task_id:path}/pause")
+async def api_downloads_pause(task_id: str) -> dict[str, Any]:
+    ok = await asyncio.to_thread(download_center.pause, task_id)
+    if not ok:
+        ok = await asyncio.to_thread(download_manager.cancel_download, task_id) or await asyncio.to_thread(
+            civitai_download_manager.cancel, task_id
+        )
+    return {"task_id": task_id, "paused": ok, "downloads": await asyncio.to_thread(_build_downloads_summary)}
+
+
+@app.post("/api/downloads/{task_id:path}/resume")
+async def api_downloads_resume(task_id: str) -> dict[str, Any]:
+    ok = await asyncio.to_thread(download_center.resume, task_id)
+    if not ok and task_id in MODEL_SPECS:
+        await asyncio.to_thread(download_center.enqueue_model, task_id)
+        ok = True
+    return {"task_id": task_id, "resumed": ok, "downloads": await asyncio.to_thread(_build_downloads_summary)}
+
+
+@app.post("/api/downloads/{task_id:path}/cancel")
+async def api_downloads_cancel(task_id: str, req: DownloadCancelRequest | None = None) -> dict[str, Any]:
+    del_part = True if req is None else bool(req.delete_partial)
+    ok = await asyncio.to_thread(download_center.cancel, task_id, delete_partial=del_part)
+    if not ok:
+        ok = await asyncio.to_thread(download_manager.cancel_download, task_id) or await asyncio.to_thread(
+            civitai_download_manager.cancel, task_id
+        )
+    return {"task_id": task_id, "canceled": ok, "downloads": await asyncio.to_thread(_build_downloads_summary)}
+
+
+@app.post("/api/downloads/{task_id:path}/retry")
+async def api_downloads_retry(task_id: str) -> dict[str, Any]:
+    ok = await asyncio.to_thread(download_center.retry, task_id)
+    if not ok and task_id in MODEL_SPECS:
+        await asyncio.to_thread(download_center.enqueue_model, task_id)
+        ok = True
+    return {"task_id": task_id, "retried": ok, "downloads": await asyncio.to_thread(_build_downloads_summary)}
+
+
+@app.post("/api/downloads/pause-all")
+async def api_downloads_pause_all() -> dict[str, Any]:
+    cnt = await asyncio.to_thread(download_center.pause_all)
+    return {"paused_count": cnt, "downloads": await asyncio.to_thread(_build_downloads_summary)}
+
+
+@app.post("/api/downloads/resume-all")
+async def api_downloads_resume_all() -> dict[str, Any]:
+    cnt = await asyncio.to_thread(download_center.resume_all)
+    return {"resumed_count": cnt, "downloads": await asyncio.to_thread(_build_downloads_summary)}
+
+
+@app.post("/api/downloads/reorder")
+async def api_downloads_reorder(req: DownloadReorderRequest) -> dict[str, Any]:
+    if req.direction and req.direction not in ("up", "down", "top", "bottom"):
+        raise HTTPException(status_code=400, detail="direction must be 'up', 'down', 'top', or 'bottom'.")
+    order = await asyncio.to_thread(
+        download_center.reorder,
+        task_id=req.task_id,
+        direction=req.direction,
+        ordered_ids=req.ordered_ids,
+    )
+    return {"order": order, "downloads": await asyncio.to_thread(_build_downloads_summary)}
+
+
+@app.get("/api/downloads/settings")
+async def api_downloads_get_settings() -> dict[str, Any]:
+    download_center.configure_workspace(engine.workspace_dir, COMFYUI_DIR)
+    return {
+        "settings": await asyncio.to_thread(download_center.get_settings),
+        "disk": await asyncio.to_thread(download_center.get_disk_info),
+    }
+
+
+@app.post("/api/downloads/settings")
+async def api_downloads_update_settings(req: DownloadSettingsRequest) -> dict[str, Any]:
+    try:
+        download_center.configure_workspace(engine.workspace_dir, COMFYUI_DIR)
+        patch = {k: v for k, v in req.model_dump().items() if v is not None}
+        settings = await asyncio.to_thread(download_center.update_settings, patch)
+        return {
+            "settings": settings,
+            "disk": await asyncio.to_thread(download_center.get_disk_info),
+            "downloads": await asyncio.to_thread(_build_downloads_summary),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@app.post("/api/downloads/shutdown")
+async def api_downloads_shutdown(req: DownloadShutdownRequest) -> dict[str, Any]:
+    st = await asyncio.to_thread(
+        download_center.set_shutdown,
+        enabled=req.enabled,
+        cancel_countdown=req.cancel_countdown,
+    )
+    return {"shutdown": st, "downloads": await asyncio.to_thread(_build_downloads_summary)}
+
+
+@app.post("/api/downloads/history/clear")
+async def api_downloads_clear_history() -> dict[str, Any]:
+    cleared = await asyncio.to_thread(download_center.clear_history)
+    return {"cleared": cleared, "downloads": await asyncio.to_thread(_build_downloads_summary)}
+
+
+@app.delete("/api/downloads/history/{entry_id}")
+async def api_downloads_delete_history(entry_id: str) -> dict[str, Any]:
+    removed = await asyncio.to_thread(download_center.remove_history_entry, entry_id)
+    return {"removed": removed, "downloads": await asyncio.to_thread(_build_downloads_summary)}
+
+
+@app.post("/api/downloads/open-folder")
+async def api_downloads_open_folder(req: DownloadOpenFolderRequest) -> dict[str, Any]:
+    raw = (req.path or "").strip()
+    if not raw:
+        raw = str(download_center.get_effective_root_dir())
+    p = Path(raw).expanduser().resolve()
+    # Restrict folder opening strictly to known model roots or workspace
+    allowed_roots = [COMFYUI_DIR.resolve(), engine.workspace_dir.resolve()]
+    custom = download_center.get_custom_destination()
+    if custom is not None:
+        allowed_roots.append(custom.resolve())
+    is_allowed = False
+    for r in allowed_roots:
+        try:
+            p.relative_to(r)
+            is_allowed = True
+            break
+        except ValueError:
+            continue
+    if not is_allowed:
+        raise HTTPException(status_code=400, detail="Folder path must be inside ClipForge models or workspace directory.")
+    opened = await asyncio.to_thread(open_folder_in_explorer, p)
+    return {"opened": opened, "path": str(p)}
 
 
 @app.get("/api/generate/status")
@@ -2273,7 +2467,7 @@ async def api_generate_status() -> dict[str, Any]:
         "downloads": downloads_summary,
         "civitai": {
             **civitai_key,
-            "downloads": civitai_download_manager.list_downloads(),
+            "downloads": _merged_civitai_downloads(),
             "curated": CURATED_CIVITAI_PICKS,
         },
     }
@@ -2771,7 +2965,8 @@ async def api_download_model(model_id: str) -> dict[str, Any]:
     if model_id not in MODEL_SPECS:
         raise HTTPException(status_code=404, detail=f"Unknown model '{model_id}'.")
     try:
-        dl = await asyncio.to_thread(download_manager.start_download, model_id)
+        download_center.configure_workspace(engine.workspace_dir, COMFYUI_DIR)
+        dl = await asyncio.to_thread(download_center.enqueue_model, model_id)
         return {
             "model_id": model_id,
             "download": dl,
@@ -2785,7 +2980,9 @@ async def api_download_model(model_id: str) -> dict[str, Any]:
 async def api_cancel_model_download(model_id: str) -> dict[str, Any]:
     if model_id not in MODEL_SPECS:
         raise HTTPException(status_code=404, detail=f"Unknown model '{model_id}'.")
-    canceled = await asyncio.to_thread(download_manager.cancel_download, model_id)
+    canceled = await asyncio.to_thread(download_center.pause, model_id) or await asyncio.to_thread(
+        download_manager.cancel_download, model_id
+    )
     return {
         "model_id": model_id,
         "canceled": canceled,

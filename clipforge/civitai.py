@@ -439,6 +439,8 @@ def _normalize_model_version(
     mid = int(model_obj.get("id") or version_obj.get("modelId") or 0)
     vid = int(version_obj.get("id") or 0)
     dl_url = str(primary.get("downloadUrl") or f"https://civitai.com/api/download/models/{vid}")
+    raw_hashes = primary.get("hashes") if isinstance(primary.get("hashes"), dict) else {}
+    sha256_val = str(raw_hashes.get("SHA256") or raw_hashes.get("sha256") or "").strip().lower() or None
 
     return {
         "model_id": mid,
@@ -452,6 +454,7 @@ def _normalize_model_version(
         "thumbs_up": int(stats.get("thumbsUpCount") or 0),
         "filename": filename,
         "size_mb": round(size_kb / 1024.0, 1),
+        "sha256": sha256_val,
         "download_url": dl_url,
         "trained_words": trained_words[:8],
         "preview_url": _extract_preview_url(version_obj),

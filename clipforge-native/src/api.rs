@@ -49,6 +49,18 @@ pub enum ApiCommand {
     DownloadModel(String),
     CancelDownload(String),
     ClearFinishedDownloads,
+    PauseDownload(String),
+    ResumeDownload(String),
+    CancelDownloadTask { task_id: String, delete_partial: bool },
+    RetryDownload(String),
+    PauseAllDownloads,
+    ResumeAllDownloads,
+    ReorderDownload { task_id: String, direction: String },
+    UpdateDownloadSettings(Value),
+    SetDownloadShutdown { enabled: Option<bool>, cancel_countdown: bool },
+    ClearDownloadHistory,
+    RemoveDownloadHistoryItem(String),
+    OpenDownloadFolder(String),
     DownloadStarterPack(String),
     SearchCivitai {
         query: String,
@@ -680,9 +692,108 @@ fn execute_command(base: &str, tok: &str, cmd: ApiCommand, tx: &Sender<ApiEvent>
         }
         ApiCommand::ClearFinishedDownloads => {
             match post_json_val(base, tok, "/api/downloads/clear-finished", &json!({}), 15) {
+                Ok(_) => execute_command(base, tok, ApiCommand::RefreshGenStatus, tx),
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::PauseDownload(task_id) => {
+            let p = format!("/api/downloads/{}/pause", urlencoding::encode(&task_id));
+            match post_json_val(base, tok, &p, &json!({}), 20) {
+                Ok(_) => execute_command(base, tok, ApiCommand::RefreshGenStatus, tx),
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::ResumeDownload(task_id) => {
+            let p = format!("/api/downloads/{}/resume", urlencoding::encode(&task_id));
+            match post_json_val(base, tok, &p, &json!({}), 20) {
+                Ok(_) => execute_command(base, tok, ApiCommand::RefreshGenStatus, tx),
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::CancelDownloadTask { task_id, delete_partial } => {
+            let p = format!("/api/downloads/{}/cancel", urlencoding::encode(&task_id));
+            match post_json_val(base, tok, &p, &json!({ "delete_partial": delete_partial }), 20) {
                 Ok(_) => {
+                    let _ = tx.send(ApiEvent::Toast {
+                        message: format!("Canceled download ({task_id})."),
+                        kind: ToastKind::Warning,
+                    });
                     execute_command(base, tok, ApiCommand::RefreshGenStatus, tx);
                 }
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::RetryDownload(task_id) => {
+            let p = format!("/api/downloads/{}/retry", urlencoding::encode(&task_id));
+            match post_json_val(base, tok, &p, &json!({}), 20) {
+                Ok(_) => {
+                    emit_ok(tx, format!("Retrying download ({task_id})."));
+                    execute_command(base, tok, ApiCommand::RefreshGenStatus, tx);
+                }
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::PauseAllDownloads => {
+            match post_json_val(base, tok, "/api/downloads/pause-all", &json!({}), 20) {
+                Ok(_) => execute_command(base, tok, ApiCommand::RefreshGenStatus, tx),
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::ResumeAllDownloads => {
+            match post_json_val(base, tok, "/api/downloads/resume-all", &json!({}), 20) {
+                Ok(_) => execute_command(base, tok, ApiCommand::RefreshGenStatus, tx),
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::ReorderDownload { task_id, direction } => {
+            match post_json_val(
+                base,
+                tok,
+                "/api/downloads/reorder",
+                &json!({ "task_id": task_id, "direction": direction }),
+                15,
+            ) {
+                Ok(_) => execute_command(base, tok, ApiCommand::RefreshGenStatus, tx),
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::UpdateDownloadSettings(body) => {
+            match post_json_val(base, tok, "/api/downloads/settings", &body, 20) {
+                Ok(_) => {
+                    emit_ok(tx, "Updated download manager settings.");
+                    execute_command(base, tok, ApiCommand::RefreshGenStatus, tx);
+                }
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::SetDownloadShutdown { enabled, cancel_countdown } => {
+            match post_json_val(
+                base,
+                tok,
+                "/api/downloads/shutdown",
+                &json!({ "enabled": enabled, "cancel_countdown": cancel_countdown }),
+                15,
+            ) {
+                Ok(_) => execute_command(base, tok, ApiCommand::RefreshGenStatus, tx),
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::ClearDownloadHistory => {
+            match post_json_val(base, tok, "/api/downloads/history/clear", &json!({}), 15) {
+                Ok(_) => execute_command(base, tok, ApiCommand::RefreshGenStatus, tx),
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::RemoveDownloadHistoryItem(entry_id) => {
+            let p = format!("/api/downloads/history/{}", urlencoding::encode(&entry_id));
+            match delete_json_val(base, tok, &p) {
+                Ok(_) => execute_command(base, tok, ApiCommand::RefreshGenStatus, tx),
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::OpenDownloadFolder(path) => {
+            match post_json_val(base, tok, "/api/downloads/open-folder", &json!({ "path": path }), 15) {
+                Ok(_) => {}
                 Err(e) => emit_err(tx, e),
             }
         }

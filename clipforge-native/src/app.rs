@@ -303,6 +303,11 @@ pub struct ClipForgeApp {
     pub show_render_modal: bool,
     pub show_downloads_popover: bool,
     pub downloads_circle_rect: Option<egui::Rect>,
+    pub downloads_tab: usize,
+    pub expanded_download_logs: HashSet<String>,
+    pub dl_speed_limit_buf: String,
+    pub dl_custom_dir_buf: String,
+    pub dl_settings_synced: bool,
 
     // CivitAI Browser State
     pub civitai_url_buf: String,
@@ -479,6 +484,11 @@ impl ClipForgeApp {
             show_render_modal: false,
             show_downloads_popover: false,
             downloads_circle_rect: None,
+            downloads_tab: 0,
+            expanded_download_logs: HashSet::new(),
+            dl_speed_limit_buf: "0".into(),
+            dl_custom_dir_buf: String::new(),
+            dl_settings_synced: false,
             civitai_url_buf: String::new(),
             civitai_search_buf: String::new(),
             civitai_type_filter: "All".into(),
@@ -902,6 +912,15 @@ impl ClipForgeApp {
                             self.simple_selected = Some(SimpleAsset::Image(g.filename));
                         }
                     }
+                    if !self.dl_settings_synced {
+                        self.dl_speed_limit_buf = if st.downloads.settings.speed_limit_mbps > 0.0 {
+                            format!("{:.1}", st.downloads.settings.speed_limit_mbps)
+                        } else {
+                            "0".into()
+                        };
+                        self.dl_custom_dir_buf = st.downloads.settings.custom_destination.clone();
+                        self.dl_settings_synced = true;
+                    }
                     self.gen_status = st;
                 }
                 ApiEvent::SfxCatalogLoaded(items) => {
@@ -1148,6 +1167,9 @@ impl eframe::App for ClipForgeApp {
             .iter()
             .any(|j| j.status == "running" || j.status == "queued");
         let active_dls = self.gen_status.downloads.active_count > 0
+            || self.gen_status.downloads.queued_count > 0
+            || self.gen_status.downloads.retrying_count > 0
+            || self.gen_status.downloads.shutdown.countdown_active
             || self
                 .gen_status
                 .models

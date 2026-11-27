@@ -1490,6 +1490,16 @@ def _classify_checkpoint_family(filename: str, folder: str) -> tuple[str, list[s
     return "z_image", ["z_image_turbo", "krea2_turbo", "chroma_hd"]
 
 
+def _get_custom_models_root() -> Path | None:
+    """Return optional user-customized download destination root without disturbing COMFYUI_DIR."""
+    try:
+        from .download_center import download_center
+
+        return download_center.get_custom_destination()
+    except Exception:
+        return None
+
+
 def list_custom_checkpoints(comfy_dir: Path = COMFYUI_DIR) -> list[dict[str, Any]]:
     """Auto-discover community CivitAI checkpoints and diffusion models across checkpoints/ & diffusion_models/."""
     builtin_names: set[str] = set()
@@ -1499,33 +1509,45 @@ def list_custom_checkpoints(comfy_dir: Path = COMFYUI_DIR) -> list[dict[str, Any
             for alt in f.get("alt_local_rels", ()):
                 builtin_names.add(Path(alt).name.lower())
 
+    roots = [comfy_dir]
+    if comfy_dir == COMFYUI_DIR:
+        custom = _get_custom_models_root()
+        if custom is not None and custom != comfy_dir:
+            roots.append(custom)
+
     out: list[dict[str, Any]] = []
-    for folder in ("checkpoints", "diffusion_models"):
-        root = comfy_dir / "models" / folder
-        if not root.exists():
-            continue
-        for p in sorted(root.rglob("*")):
-            if not p.is_file() or p.suffix.lower() not in (".safetensors", ".gguf", ".ckpt"):
+    seen_keys: set[tuple[str, str]] = set()
+    for base_dir in roots:
+        for folder in ("checkpoints", "diffusion_models"):
+            root = base_dir / "models" / folder
+            if not root.exists():
                 continue
-            try:
-                sz = p.stat().st_size
-            except OSError:
-                continue
-            if sz < 50 * 1024 * 1024:
-                continue
-            rel_name = p.relative_to(root).as_posix()
-            family, compat = _classify_checkpoint_family(rel_name, folder)
-            out.append(
-                {
-                    "name": rel_name,
-                    "filename": p.name,
-                    "folder": folder,
-                    "family": family,
-                    "compatible_models": compat,
-                    "size_gb": round(sz / (1024**3), 2),
-                    "is_builtin": p.name.lower() in builtin_names,
-                }
-            )
+            for p in sorted(root.rglob("*")):
+                if not p.is_file() or p.suffix.lower() not in (".safetensors", ".gguf", ".ckpt"):
+                    continue
+                try:
+                    sz = p.stat().st_size
+                except OSError:
+                    continue
+                if sz < 50 * 1024 * 1024:
+                    continue
+                rel_name = p.relative_to(root).as_posix()
+                dedup_key = (folder, rel_name.lower())
+                if dedup_key in seen_keys:
+                    continue
+                seen_keys.add(dedup_key)
+                family, compat = _classify_checkpoint_family(rel_name, folder)
+                out.append(
+                    {
+                        "name": rel_name,
+                        "filename": p.name,
+                        "folder": folder,
+                        "family": family,
+                        "compatible_models": compat,
+                        "size_gb": round(sz / (1024**3), 2),
+                        "is_builtin": p.name.lower() in builtin_names,
+                    }
+                )
     # Community/custom checkpoints first so CivitAI installs stand out cleanly
     out.sort(key=lambda x: (x["is_builtin"], x["name"].lower()))
     return out
@@ -1558,29 +1580,40 @@ def list_available_loras(
     triggers_file: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Auto-discover user and built-in LoRA files in ComfyUI/models/loras/ with family tags & trigger words."""
-    loras_root = comfy_dir / "models" / "loras"
-    if not loras_root.exists():
-        return []
+    roots = [comfy_dir]
+    if comfy_dir == COMFYUI_DIR:
+        custom = _get_custom_models_root()
+        if custom is not None and custom != comfy_dir:
+            roots.append(custom)
+
     triggers = _load_lora_triggers(triggers_file)
     out: list[dict[str, Any]] = []
-    for p in sorted(loras_root.rglob("*")):
-        if not p.is_file() or p.suffix.lower() not in (".safetensors", ".pt", ".ckpt"):
+    seen_names: set[str] = set()
+    for base_dir in roots:
+        loras_root = base_dir / "models" / "loras"
+        if not loras_root.exists():
             continue
-        if p.stat().st_size < 1024:
-            continue
-        rel_name = p.relative_to(loras_root).as_posix()
-        base_low = p.name.lower()
-        is_builtin = any(base_low.startswith(pref) for pref in _BUILTIN_LORA_PREFIXES)
-        out.append(
-            {
-                "name": rel_name,
-                "filename": p.name,
-                "family": _classify_lora_family(rel_name),
-                "size_mb": round(p.stat().st_size / (1024 * 1024), 1),
-                "is_builtin": is_builtin,
-                "trigger": triggers.get(rel_name, ""),
-            }
-        )
+        for p in sorted(loras_root.rglob("*")):
+            if not p.is_file() or p.suffix.lower() not in (".safetensors", ".pt", ".ckpt"):
+                continue
+            if p.stat().st_size < 1024:
+                continue
+            rel_name = p.relative_to(loras_root).as_posix()
+            if rel_name.lower() in seen_names:
+                continue
+            seen_names.add(rel_name.lower())
+            base_low = p.name.lower()
+            is_builtin = any(base_low.startswith(pref) for pref in _BUILTIN_LORA_PREFIXES)
+            out.append(
+                {
+                    "name": rel_name,
+                    "filename": p.name,
+                    "family": _classify_lora_family(rel_name),
+                    "size_mb": round(p.stat().st_size / (1024 * 1024), 1),
+                    "is_builtin": is_builtin,
+                    "trigger": triggers.get(rel_name, ""),
+                }
+            )
     # User LoRAs first, then builtin speed LoRAs
     out.sort(key=lambda x: (x["is_builtin"], x["name"].lower()))
     return out
@@ -1784,26 +1817,32 @@ def apply_prompt_preset(
 
 def _resolve_existing_slot_file(file_spec: dict[str, Any], comfy_dir: Path) -> Path | None:
     """Return an existing file on disk satisfying a MODEL_SPECS file slot (primary, alt, or scan_dir checkpoint)."""
-    primary = comfy_dir / file_spec["local_rel"]
-    alts = [comfy_dir / rel for rel in file_spec.get("alt_local_rels", ())]
+    roots = [comfy_dir]
+    if comfy_dir == COMFYUI_DIR:
+        custom = _get_custom_models_root()
+        if custom is not None and custom != comfy_dir:
+            roots.append(custom)
 
     # On 14GB+ GPUs, prefer full/FP8 safetensors when both variants exist on disk
     prefer_alt = int(detect_gpu_info().get("vram_mb") or 0) >= 14000
-    ordered = [*alts, primary] if prefer_alt else [primary, *alts]
-    for cand in ordered:
-        if cand.exists() and cand.stat().st_size > 1024 * 1024:
-            return cand
-    scan_dir = file_spec.get("scan_dir")
-    if scan_dir:
-        sroot = comfy_dir / scan_dir
-        if sroot.exists():
-            cands = [
-                p
-                for p in sorted(sroot.rglob("*"))
-                if p.is_file() and p.suffix.lower() in (".safetensors", ".ckpt") and p.stat().st_size > 100 * 1024 * 1024
-            ]
-            if cands:
-                return cands[0]
+    for base_dir in roots:
+        primary = base_dir / file_spec["local_rel"]
+        alts = [base_dir / rel for rel in file_spec.get("alt_local_rels", ())]
+        ordered = [*alts, primary] if prefer_alt else [primary, *alts]
+        for cand in ordered:
+            if cand.exists() and cand.stat().st_size > 1024 * 1024:
+                return cand
+        scan_dir = file_spec.get("scan_dir")
+        if scan_dir:
+            sroot = base_dir / scan_dir
+            if sroot.exists():
+                cands = [
+                    p
+                    for p in sorted(sroot.rglob("*"))
+                    if p.is_file() and p.suffix.lower() in (".safetensors", ".ckpt") and p.stat().st_size > 100 * 1024 * 1024
+                ]
+                if cands:
+                    return cands[0]
     return None
 
 
@@ -2121,7 +2160,15 @@ def get_model_availability(comfy_dir: Path = COMFYUI_DIR) -> dict[str, dict[str,
             def_steps = 20
             def_cfg = 2.5
 
-        dl_state = download_manager.get_state_dict(model_id)
+        dl_state = None
+        try:
+            from .download_center import download_center
+
+            dl_state = download_center.get_model_download_dict(model_id)
+        except Exception:
+            dl_state = None
+        if dl_state is None:
+            dl_state = download_manager.get_state_dict(model_id)
         report[model_id] = {
             "id": model_id,
             "kind": spec["kind"],
@@ -2214,6 +2261,16 @@ def ensure_comfyui_running(
 
     if "--preview-method" not in extra_args:
         extra_args.extend(["--preview-method", "latent2rgb"])
+
+    if "--extra-model-paths-config" not in extra_args:
+        try:
+            from .download_center import download_center
+
+            extra_yaml = download_center.extra_model_paths_file
+            if download_center.get_custom_destination() is not None and extra_yaml.exists():
+                extra_args.extend(["--extra-model-paths-config", str(extra_yaml)])
+        except Exception:
+            pass
 
     # Auto-enable SageAttention if installed in ComfyUI's venv (major RTX 40-series Ada speedup)
     if "--use-sage-attention" not in extra_args:

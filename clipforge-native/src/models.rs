@@ -334,6 +334,12 @@ pub struct DownloadsSummary {
     #[serde(default)]
     pub active_count: usize,
     #[serde(default)]
+    pub queued_count: usize,
+    #[serde(default)]
+    pub paused_count: usize,
+    #[serde(default)]
+    pub retrying_count: usize,
+    #[serde(default)]
     pub completed_count: usize,
     #[serde(default)]
     pub failed_count: usize,
@@ -352,7 +358,126 @@ pub struct DownloadsSummary {
     #[serde(default)]
     pub eta_sec: Option<f64>,
     #[serde(default)]
+    pub disk: DiskSpaceInfo,
+    #[serde(default)]
+    pub settings: DownloadSettingsInfo,
+    #[serde(default)]
+    pub shutdown: ShutdownStatusInfo,
+    #[serde(default)]
+    pub history: Vec<DownloadHistoryEntry>,
+    #[serde(default)]
     pub items: Vec<DownloadCenterItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DiskSpaceInfo {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub free_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub required_bytes: u64,
+    #[serde(default)]
+    pub low_space: bool,
+    #[serde(default)]
+    pub insufficient_space: bool,
+    #[serde(default)]
+    pub warning_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DownloadSettingsInfo {
+    #[serde(default)]
+    pub speed_limit_mbps: f64,
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent: usize,
+    #[serde(default)]
+    pub custom_destination: String,
+    #[serde(default = "default_true")]
+    pub auto_install_dependencies: bool,
+    #[serde(default = "default_true")]
+    pub desktop_notifications: bool,
+    #[serde(default = "default_true")]
+    pub auto_retry_on_disconnect: bool,
+    #[serde(default = "default_true")]
+    pub auto_resume_on_startup: bool,
+    #[serde(default = "default_true")]
+    pub verify_integrity: bool,
+    #[serde(default = "default_disk_warn")]
+    pub disk_warning_gb: f64,
+}
+
+fn default_max_concurrent() -> usize { 2 }
+fn default_disk_warn() -> f64 { 5.0 }
+
+impl Default for DownloadSettingsInfo {
+    fn default() -> Self {
+        Self {
+            speed_limit_mbps: 0.0,
+            max_concurrent: 2,
+            custom_destination: String::new(),
+            auto_install_dependencies: true,
+            desktop_notifications: true,
+            auto_retry_on_disconnect: true,
+            auto_resume_on_startup: true,
+            verify_integrity: true,
+            disk_warning_gb: 5.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ShutdownStatusInfo {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub countdown_active: bool,
+    #[serde(default)]
+    pub countdown_sec: Option<f64>,
+    #[serde(default)]
+    pub triggered: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DownloadHistoryEntry {
+    #[serde(default)]
+    pub entry_id: String,
+    #[serde(default)]
+    pub task_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub duration_sec: f64,
+    #[serde(default)]
+    pub avg_speed_mbps: f64,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub checksum_algo: String,
+    #[serde(default)]
+    pub destination_dir: String,
+    #[serde(default)]
+    pub dest_paths: Vec<String>,
+    #[serde(default)]
+    pub completed_at: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DownloadLogEntry {
+    #[serde(default)]
+    pub ts: f64,
+    #[serde(default)]
+    pub level: String,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -366,7 +491,15 @@ pub struct DownloadCenterItem {
     #[serde(default)]
     pub subtitle: String,
     #[serde(default)]
+    pub priority: i64,
+    #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub stage_pct: f64,
+    #[serde(default)]
+    pub stage_detail: String,
     #[serde(default)]
     pub downloaded_bytes: u64,
     #[serde(default)]
@@ -386,11 +519,35 @@ pub struct DownloadCenterItem {
     #[serde(default)]
     pub current_file: String,
     #[serde(default)]
+    pub destination_dir: String,
+    #[serde(default)]
+    pub dest_paths: Vec<String>,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub checksum_algo: String,
+    #[serde(default)]
+    pub checksum_value: Option<String>,
+    #[serde(default)]
+    pub retry_count: usize,
+    #[serde(default)]
+    pub max_retries: usize,
+    #[serde(default)]
+    pub next_retry_in_sec: Option<f64>,
+    #[serde(default)]
+    pub dependency_for: Option<String>,
+    #[serde(default)]
+    pub can_pause: bool,
+    #[serde(default)]
+    pub can_resume: bool,
+    #[serde(default)]
     pub can_cancel: bool,
     #[serde(default)]
     pub can_retry: bool,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default)]
+    pub logs: Vec<DownloadLogEntry>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
