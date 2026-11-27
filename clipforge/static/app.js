@@ -45,6 +45,27 @@ const el = {
   btnClearTimeline: document.getElementById("btnClearTimeline"),
   btnDownloadRender: document.getElementById("btnDownloadRender"),
   btnRender: document.getElementById("btnRender"),
+  downloadsAnchor: document.getElementById("downloadsAnchor"),
+  btnDownloadsCircle: document.getElementById("btnDownloadsCircle"),
+  downloadsRingArc: document.getElementById("downloadsRingArc"),
+  downloadsCircleCenter: document.getElementById("downloadsCircleCenter"),
+  downloadsCircleBadge: document.getElementById("downloadsCircleBadge"),
+  downloadsHoverCard: document.getElementById("downloadsHoverCard"),
+  downloadsHoverBody: document.getElementById("downloadsHoverBody"),
+  downloadsDetailPanel: document.getElementById("downloadsDetailPanel"),
+  downloadsDetailStatusPill: document.getElementById("downloadsDetailStatusPill"),
+  btnClearFinishedDownloads: document.getElementById("btnClearFinishedDownloads"),
+  btnCloseDownloadsDetail: document.getElementById("btnCloseDownloadsDetail"),
+  downloadsOverallCard: document.getElementById("downloadsOverallCard"),
+  downloadsOverallPct: document.getElementById("downloadsOverallPct"),
+  downloadsOverallBar: document.getElementById("downloadsOverallBar"),
+  downloadsMetricSpeed: document.getElementById("downloadsMetricSpeed"),
+  downloadsMetricEta: document.getElementById("downloadsMetricEta"),
+  downloadsMetricDone: document.getElementById("downloadsMetricDone"),
+  downloadsMetricLeft: document.getElementById("downloadsMetricLeft"),
+  downloadsItemsList: document.getElementById("downloadsItemsList"),
+  btnDownloadsOpenModels: document.getElementById("btnDownloadsOpenModels"),
+  downloadsFooterReadyText: document.getElementById("downloadsFooterReadyText"),
   importPathInput: document.getElementById("importPathInput"),
   btnImportPath: document.getElementById("btnImportPath"),
   fileUploadInput: document.getElementById("fileUploadInput"),
@@ -3700,6 +3721,7 @@ async function refreshGeneratorStatus() {
     renderLoraStacker(data.loras);
     renderJobs(data.jobs);
     renderGallery(data.gallery, data.videos);
+    renderDownloadsCenter(data);
 
     if (el.voiceStatusBadge && data.voice) {
       el.voiceStatusBadge.textContent = data.voice.ready ? "F5-TTS Ready" : "F5-TTS Offline";
@@ -3711,7 +3733,8 @@ async function refreshGeneratorStatus() {
     }
 
     // Adaptive polling: fast 1.2s during active downloads/renders, calm 3.5s when idle
-    const nextDelay = activeDls.length > 0 || activeJobs.length > 0 ? 1200 : 3500;
+    const hasUnifiedActiveDl = Boolean(data.downloads && data.downloads.active_count > 0);
+    const nextDelay = activeDls.length > 0 || hasUnifiedActiveDl || activeJobs.length > 0 ? 1200 : 3500;
     clearTimeout(genState.pollTimer);
     genState.pollTimer = setTimeout(refreshGeneratorStatus, nextDelay);
   } catch (_) {
@@ -4715,6 +4738,419 @@ async function loadSfxSoundboard() {
 }
 
 window.addEventListener("resize", renderMemeLayoutOverlay);
+
+// ---------------------------------------------------------------------------
+// Top-Right Downloads Progress Circle + Hover Quick-View + Detailed Breakdown
+// ---------------------------------------------------------------------------
+const downloadsUiState = {
+  detailOpen: false,
+  hovering: false,
+  lastData: null,
+};
+
+function formatDownloadBytes(bytes) {
+  const b = Math.max(0, Number(bytes) || 0);
+  const KB = 1024;
+  const MB = 1024 * 1024;
+  const GB = 1024 * 1024 * 1024;
+  if (b >= GB) return `${(b / GB).toFixed(2)} GB`;
+  if (b >= MB) return b >= 100 * MB ? `${(b / MB).toFixed(0)} MB` : `${(b / MB).toFixed(1)} MB`;
+  if (b >= KB) return `${(b / KB).toFixed(0)} KB`;
+  return `${Math.round(b)} B`;
+}
+
+function formatDownloadSpeed(mbps) {
+  const s = Number(mbps) || 0;
+  if (s <= 0.005) return "—";
+  if (s >= 100) return `${s.toFixed(0)} MB/s`;
+  if (s >= 1) return `${s.toFixed(1)} MB/s`;
+  return `${(s * 1024).toFixed(0)} KB/s`;
+}
+
+function formatDownloadEta(etaSec, status) {
+  if (status === "completed") return "Done";
+  if (status === "canceled") return "Paused";
+  if (status === "failed") return "Failed";
+  if (etaSec === null || etaSec === undefined || !Number.isFinite(Number(etaSec)) || Number(etaSec) < 0) {
+    return "Estimating...";
+  }
+  const sec = Number(etaSec);
+  if (sec < 1) return "< 1s";
+  const total = Math.round(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+  if (m > 0) return `${m}m ${String(s).padStart(2, "0")}s`;
+  return `${s}s`;
+}
+
+function setDownloadsDetailOpen(open) {
+  downloadsUiState.detailOpen = Boolean(open);
+  if (el.downloadsDetailPanel) {
+    el.downloadsDetailPanel.classList.toggle("hidden", !downloadsUiState.detailOpen);
+  }
+  if (el.btnDownloadsCircle) {
+    el.btnDownloadsCircle.classList.toggle("open", downloadsUiState.detailOpen);
+    el.btnDownloadsCircle.setAttribute("aria-expanded", String(downloadsUiState.detailOpen));
+  }
+  if (el.downloadsHoverCard) {
+    el.downloadsHoverCard.classList.toggle("hidden", downloadsUiState.detailOpen || !downloadsUiState.hovering);
+  }
+  if (downloadsUiState.detailOpen) {
+    refreshGeneratorStatus();
+  }
+}
+
+function renderDownloadsCenter(statusData) {
+  if (!el.btnDownloadsCircle || !statusData) return;
+  downloadsUiState.lastData = statusData;
+
+  const dl = statusData.downloads || {
+    active_count: 0,
+    completed_count: 0,
+    failed_count: 0,
+    canceled_count: 0,
+    total_bytes: 0,
+    downloaded_bytes: 0,
+    remaining_bytes: 0,
+    pct: 0,
+    speed_mbps: 0,
+    eta_sec: null,
+    items: [],
+  };
+  const models = Object.values(statusData.models || {});
+  const readyCount = models.filter((m) => m.ready).length;
+  const totalModels = models.length;
+
+  const isActive = (dl.active_count || 0) > 0;
+  const hasFailed = (dl.failed_count || 0) > 0;
+  const hasPaused = (dl.canceled_count || 0) > 0;
+  const allDone = !isActive && (dl.completed_count || 0) > 0 && !hasFailed && !hasPaused;
+  const finishedCount = (dl.completed_count || 0) + (dl.failed_count || 0) + (dl.canceled_count || 0);
+
+  // 1. Update Circle Ring & Center Glyph
+  el.btnDownloadsCircle.classList.toggle("active", isActive);
+  el.btnDownloadsCircle.classList.toggle("done", allDone);
+  el.btnDownloadsCircle.classList.toggle("failed", !isActive && hasFailed);
+  el.btnDownloadsCircle.classList.toggle("paused", !isActive && !hasFailed && hasPaused);
+
+  const circumference = 2 * Math.PI * 15; // 94.2478
+  const frac = isActive ? Math.max(0.02, Math.min(1, (dl.pct || 0) / 100)) : allDone ? 1 : 0;
+  if (el.downloadsRingArc) {
+    el.downloadsRingArc.setAttribute("stroke-dasharray", circumference.toFixed(2));
+    el.downloadsRingArc.setAttribute("stroke-dashoffset", (circumference * (1 - frac)).toFixed(2));
+  }
+
+  if (el.downloadsCircleCenter) {
+    el.downloadsCircleCenter.innerHTML = "";
+    if (isActive) {
+      el.downloadsCircleCenter.textContent = `${Math.round(Math.min(99, dl.pct || 0))}%`;
+    } else if (allDone) {
+      el.downloadsCircleCenter.innerHTML =
+        '<svg class="downloads-arrow-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
+        '<path d="M3.5 8.5L6.5 11.5L12.5 4.8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    } else {
+      el.downloadsCircleCenter.innerHTML =
+        '<svg class="downloads-arrow-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
+        '<path d="M8 2.5V10.5M8 10.5L4.75 7.25M8 10.5L11.25 7.25M3 13.25H13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    }
+  }
+
+  if (el.downloadsCircleBadge) {
+    el.downloadsCircleBadge.className = "downloads-circle-badge";
+    if (dl.active_count > 1) {
+      el.downloadsCircleBadge.textContent = String(dl.active_count);
+    } else if (!isActive && hasFailed) {
+      el.downloadsCircleBadge.textContent = "!";
+      el.downloadsCircleBadge.classList.add("err");
+    } else if (!isActive && hasPaused) {
+      el.downloadsCircleBadge.textContent = "⏸";
+      el.downloadsCircleBadge.classList.add("warn");
+    } else {
+      el.downloadsCircleBadge.classList.add("hidden");
+    }
+  }
+
+  // 2. Render Hover Quick-View Card
+  if (el.downloadsHoverBody) {
+    el.downloadsHoverBody.innerHTML = "";
+    if (isActive) {
+      const top = document.createElement("div");
+      top.className = "downloads-overall-top";
+      const tLeft = document.createElement("span");
+      tLeft.textContent = `⬇ Installing (${dl.active_count} active)`;
+      const tRight = document.createElement("span");
+      tRight.className = "downloads-overall-pct";
+      tRight.textContent = `${(dl.pct || 0).toFixed(1)}%`;
+      top.append(tLeft, tRight);
+
+      const track = document.createElement("div");
+      track.className = "downloads-progress-track";
+      track.style.marginTop = "6px";
+      const fill = document.createElement("div");
+      fill.className = "downloads-progress-fill";
+      fill.style.width = `${Math.max(2, Math.min(100, dl.pct || 0))}%`;
+      track.appendChild(fill);
+
+      const meta = document.createElement("div");
+      meta.className = "downloads-hover-meta";
+      const mLeft = document.createElement("span");
+      mLeft.textContent = `⚡ ${formatDownloadSpeed(dl.speed_mbps)} · ⏱ ${formatDownloadEta(dl.eta_sec, "downloading")}`;
+      const mRight = document.createElement("span");
+      mRight.textContent = `${formatDownloadBytes(dl.remaining_bytes)} left`;
+      meta.append(mLeft, mRight);
+
+      el.downloadsHoverBody.append(top, track, meta);
+
+      const activeItems = (dl.items || []).filter((i) => i.status === "downloading");
+      for (const item of activeItems.slice(0, 3)) {
+        const row = document.createElement("div");
+        row.className = "downloads-hover-row";
+        const nm = document.createElement("span");
+        nm.className = "downloads-item-name";
+        nm.textContent = item.name || item.id;
+        const pc = document.createElement("span");
+        pc.className = "downloads-overall-pct";
+        pc.textContent = `${Math.round(item.pct || 0)}%`;
+        row.append(nm, pc);
+        el.downloadsHoverBody.appendChild(row);
+      }
+      if (activeItems.length > 3) {
+        const more = document.createElement("div");
+        more.className = "downloads-hover-hint";
+        more.textContent = `+${activeItems.length - 3} more in progress...`;
+        el.downloadsHoverBody.appendChild(more);
+      }
+      const hint = document.createElement("div");
+      hint.className = "downloads-hover-hint";
+      hint.textContent = "Click circle for full breakdown";
+      el.downloadsHoverBody.appendChild(hint);
+    } else {
+      const top = document.createElement("div");
+      top.className = "downloads-overall-top";
+      const tLeft = document.createElement("span");
+      tLeft.textContent = hasFailed
+        ? `⚠ ${dl.failed_count} download failed`
+        : hasPaused
+          ? `⏸ ${dl.canceled_count} download paused`
+          : allDone
+            ? `✓ ${dl.completed_count} install complete`
+            : "⬇ Downloads";
+      const tRight = document.createElement("span");
+      tRight.style.color = "#94a3b8";
+      tRight.style.fontSize = "11px";
+      tRight.textContent = `${readyCount}/${totalModels} ready`;
+      top.append(tLeft, tRight);
+
+      const hint = document.createElement("div");
+      hint.className = "downloads-hover-hint";
+      hint.textContent =
+        (dl.items || []).length > 0
+          ? "Click circle for full download breakdown & history."
+          : "No active downloads. Click to view details or install packs.";
+      el.downloadsHoverBody.append(top, hint);
+    }
+  }
+
+  // 3. Render Detailed Breakdown Panel
+  if (el.downloadsDetailStatusPill) {
+    el.downloadsDetailStatusPill.className = "downloads-status-pill";
+    if (isActive) {
+      el.downloadsDetailStatusPill.textContent = `${dl.active_count} active`;
+      el.downloadsDetailStatusPill.classList.add("active");
+    } else if (hasFailed) {
+      el.downloadsDetailStatusPill.textContent = `${dl.failed_count} failed`;
+      el.downloadsDetailStatusPill.classList.add("failed");
+    } else if (allDone) {
+      el.downloadsDetailStatusPill.textContent = "Up to date";
+      el.downloadsDetailStatusPill.classList.add("done");
+    } else {
+      el.downloadsDetailStatusPill.textContent = "Idle";
+    }
+  }
+
+  if (el.btnClearFinishedDownloads) {
+    el.btnClearFinishedDownloads.classList.toggle("hidden", finishedCount === 0);
+  }
+
+  if (el.downloadsOverallCard) {
+    el.downloadsOverallCard.classList.toggle("hidden", !isActive);
+    if (isActive) {
+      if (el.downloadsOverallPct) el.downloadsOverallPct.textContent = `${(dl.pct || 0).toFixed(1)}%`;
+      if (el.downloadsOverallBar) el.downloadsOverallBar.style.width = `${Math.max(2, Math.min(100, dl.pct || 0))}%`;
+      if (el.downloadsMetricSpeed) el.downloadsMetricSpeed.textContent = formatDownloadSpeed(dl.speed_mbps);
+      if (el.downloadsMetricEta) el.downloadsMetricEta.textContent = formatDownloadEta(dl.eta_sec, "downloading");
+      if (el.downloadsMetricDone) el.downloadsMetricDone.textContent = formatDownloadBytes(dl.downloaded_bytes);
+      if (el.downloadsMetricLeft) el.downloadsMetricLeft.textContent = formatDownloadBytes(dl.remaining_bytes);
+    }
+  }
+
+  if (el.downloadsFooterReadyText) {
+    el.downloadsFooterReadyText.textContent = `${readyCount}/${totalModels} engines ready`;
+  }
+
+  if (el.downloadsItemsList) {
+    el.downloadsItemsList.innerHTML = "";
+    const items = dl.items || [];
+    if (items.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "downloads-empty-box";
+      const strong = document.createElement("strong");
+      strong.textContent = "No active or recent downloads";
+      const sub = document.createElement("span");
+      sub.textContent = `${readyCount} of ${totalModels} local AI engines are installed and ready.`;
+      empty.append(strong, sub);
+      el.downloadsItemsList.appendChild(empty);
+    } else {
+      for (const item of items) {
+        const card = document.createElement("div");
+        card.className = "downloads-item-card";
+
+        const top = document.createElement("div");
+        top.className = "downloads-item-top";
+        const nm = document.createElement("span");
+        nm.className = "downloads-item-name";
+        nm.textContent = item.name || item.id;
+
+        const badges = document.createElement("div");
+        badges.className = "downloads-item-badges";
+        const kTag = document.createElement("span");
+        kTag.className = `downloads-mini-tag ${item.kind || "model"}`;
+        kTag.textContent = item.kind === "civitai" ? "Style" : item.kind === "ollama" ? "Director" : "Engine";
+        const sTag = document.createElement("span");
+        const stCls = item.status === "completed" ? "done" : item.status === "canceled" ? "paused" : item.status === "failed" ? "failed" : "";
+        sTag.className = `downloads-mini-tag ${stCls}`.trim();
+        sTag.textContent =
+          item.status === "downloading"
+            ? `${(item.pct || 0).toFixed(0)}%`
+            : item.status === "completed"
+              ? "Installed"
+              : item.status === "canceled"
+                ? "Paused"
+                : "Failed";
+        badges.append(kTag, sTag);
+        top.append(nm, badges);
+        card.appendChild(top);
+
+        if (item.subtitle) {
+          const sub = document.createElement("div");
+          sub.className = "downloads-item-sub";
+          sub.textContent = item.subtitle;
+          card.appendChild(sub);
+        }
+
+        const track = document.createElement("div");
+        track.className = "downloads-progress-track";
+        const fill = document.createElement("div");
+        fill.className = `downloads-progress-fill ${stCls}`.trim();
+        const barPct = item.status === "completed" ? 100 : Math.max(0, Math.min(100, item.pct || 0));
+        fill.style.width = `${barPct}%`;
+        track.appendChild(fill);
+        card.appendChild(track);
+
+        const bottom = document.createElement("div");
+        bottom.className = "downloads-item-bottom";
+        const stats = document.createElement("span");
+        if (item.status === "downloading") {
+          stats.textContent = `${formatDownloadBytes(item.downloaded_bytes)} / ${formatDownloadBytes(item.total_bytes)} · ${formatDownloadBytes(item.remaining_bytes)} left · ${formatDownloadSpeed(item.speed_mbps)} · ETA ${formatDownloadEta(item.eta_sec, item.status)}`;
+        } else if (item.status === "completed") {
+          stats.textContent = `Installed · ${formatDownloadBytes(Math.max(item.total_bytes || 0, item.downloaded_bytes || 0))}`;
+        } else {
+          stats.textContent = `${formatDownloadBytes(item.downloaded_bytes)} / ${formatDownloadBytes(item.total_bytes)} · ${formatDownloadBytes(item.remaining_bytes)} left`;
+        }
+        bottom.appendChild(stats);
+
+        if (item.can_cancel) {
+          const btnPause = document.createElement("button");
+          btnPause.type = "button";
+          btnPause.className = "btn btn-ghost btn-xs";
+          btnPause.textContent = "⏸ Pause";
+          btnPause.addEventListener("click", async () => {
+            if (item.kind === "civitai") {
+              await apiCall(`/api/civitai/cancel/${encodeURIComponent(item.id)}`, "POST");
+              await refreshGeneratorStatus();
+            } else if (item.kind === "model") {
+              await cancelModelDownload(item.id);
+            }
+          });
+          bottom.appendChild(btnPause);
+        } else if (item.can_retry && item.kind === "model") {
+          const btnResume = document.createElement("button");
+          btnResume.type = "button";
+          btnResume.className = "btn btn-secondary btn-xs";
+          btnResume.textContent = "▶ Resume";
+          btnResume.addEventListener("click", () => startModelDownload(item.id));
+          bottom.appendChild(btnResume);
+        }
+        card.appendChild(bottom);
+
+        if (item.error) {
+          const errDiv = document.createElement("div");
+          errDiv.className = "downloads-item-err";
+          errDiv.textContent = item.error;
+          card.appendChild(errDiv);
+        }
+
+        el.downloadsItemsList.appendChild(card);
+      }
+    }
+  }
+}
+
+if (el.btnDownloadsCircle) {
+  el.btnDownloadsCircle.addEventListener("mouseenter", () => {
+    downloadsUiState.hovering = true;
+    if (!downloadsUiState.detailOpen && el.downloadsHoverCard) {
+      el.downloadsHoverCard.classList.remove("hidden");
+    }
+  });
+  el.btnDownloadsCircle.addEventListener("mouseleave", () => {
+    downloadsUiState.hovering = false;
+    if (el.downloadsHoverCard) {
+      el.downloadsHoverCard.classList.add("hidden");
+    }
+  });
+  el.btnDownloadsCircle.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    setDownloadsDetailOpen(!downloadsUiState.detailOpen);
+  });
+}
+
+if (el.btnCloseDownloadsDetail) {
+  el.btnCloseDownloadsDetail.addEventListener("click", () => setDownloadsDetailOpen(false));
+}
+
+if (el.btnClearFinishedDownloads) {
+  el.btnClearFinishedDownloads.addEventListener("click", async () => {
+    try {
+      await apiCall("/api/downloads/clear-finished", "POST");
+      await refreshGeneratorStatus();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
+}
+
+if (el.btnDownloadsOpenModels) {
+  el.btnDownloadsOpenModels.addEventListener("click", () => {
+    setDownloadsDetailOpen(false);
+    if (el.btnOpenModels) el.btnOpenModels.click();
+  });
+}
+
+document.addEventListener("click", (ev) => {
+  if (!downloadsUiState.detailOpen || !el.downloadsAnchor) return;
+  if (!el.downloadsAnchor.contains(ev.target)) {
+    setDownloadsDetailOpen(false);
+  }
+});
+
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && downloadsUiState.detailOpen) {
+    setDownloadsDetailOpen(false);
+  }
+});
 
 // Bootstrap
 (async function init() {

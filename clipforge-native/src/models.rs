@@ -324,7 +324,73 @@ pub struct GeneratorStatus {
     #[serde(default)]
     pub starter_packs: Vec<StarterPack>,
     #[serde(default)]
+    pub downloads: DownloadsSummary,
+    #[serde(default)]
     pub civitai: CivitaiStatus,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DownloadsSummary {
+    #[serde(default)]
+    pub active_count: usize,
+    #[serde(default)]
+    pub completed_count: usize,
+    #[serde(default)]
+    pub failed_count: usize,
+    #[serde(default)]
+    pub canceled_count: usize,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub downloaded_bytes: u64,
+    #[serde(default)]
+    pub remaining_bytes: u64,
+    #[serde(default)]
+    pub pct: f64,
+    #[serde(default)]
+    pub speed_mbps: f64,
+    #[serde(default)]
+    pub eta_sec: Option<f64>,
+    #[serde(default)]
+    pub items: Vec<DownloadCenterItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DownloadCenterItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub downloaded_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub remaining_bytes: u64,
+    #[serde(default)]
+    pub pct: f64,
+    #[serde(default)]
+    pub speed_mbps: f64,
+    #[serde(default)]
+    pub eta_sec: Option<f64>,
+    #[serde(default)]
+    pub file_index: usize,
+    #[serde(default)]
+    pub total_files: usize,
+    #[serde(default)]
+    pub current_file: String,
+    #[serde(default)]
+    pub can_cancel: bool,
+    #[serde(default)]
+    pub can_retry: bool,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

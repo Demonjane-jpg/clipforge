@@ -301,6 +301,8 @@ pub struct ClipForgeApp {
     pub show_cast_modal: bool,
     pub show_storyboard_modal: bool,
     pub show_render_modal: bool,
+    pub show_downloads_popover: bool,
+    pub downloads_circle_rect: Option<egui::Rect>,
 
     // CivitAI Browser State
     pub civitai_url_buf: String,
@@ -475,6 +477,8 @@ impl ClipForgeApp {
             show_cast_modal: false,
             show_storyboard_modal: false,
             show_render_modal: false,
+            show_downloads_popover: false,
+            downloads_circle_rect: None,
             civitai_url_buf: String::new(),
             civitai_search_buf: String::new(),
             civitai_type_filter: "All".into(),
@@ -1143,11 +1147,12 @@ impl eframe::App for ClipForgeApp {
             .jobs
             .iter()
             .any(|j| j.status == "running" || j.status == "queued");
-        let active_dls = self
-            .gen_status
-            .models
-            .values()
-            .any(|m| m.download.as_ref().map(|d| d.status == "downloading").unwrap_or(false))
+        let active_dls = self.gen_status.downloads.active_count > 0
+            || self
+                .gen_status
+                .models
+                .values()
+                .any(|m| m.download.as_ref().map(|d| d.status == "downloading").unwrap_or(false))
             || self
                 .gen_status
                 .civitai

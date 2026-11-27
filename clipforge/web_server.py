@@ -2069,6 +2069,167 @@ async def api_upload_lora(file: UploadFile = File(...)) -> dict[str, Any]:
     }
 
 
+def _build_downloads_summary() -> dict[str, Any]:
+    """Aggregate all active & recent model, starter-pack, CivitAI, and Ollama downloads with speed/ETA/bytes."""
+    items: list[dict[str, Any]] = []
+
+    for md in download_manager.list_downloads():
+        model_id = str(md.get("model_id") or "")
+        status = str(md.get("status") or "idle")
+        cur_file = str(md.get("current_file") or "")
+        f_idx = int(md.get("file_index") or 0)
+        f_tot = int(md.get("total_files") or 0)
+        subtitle = cur_file
+        if cur_file and f_tot > 1 and f_idx > 0:
+            subtitle = f"{cur_file} (file {f_idx}/{f_tot})"
+        elif status == "completed":
+            subtitle = f"{f_tot} file{'s' if f_tot != 1 else ''} installed" if f_tot > 0 else "Installed"
+        elif status == "canceled":
+            subtitle = "Paused (.part saved for resume)"
+        items.append(
+            {
+                "id": model_id,
+                "kind": "model",
+                "name": str(md.get("display_name") or model_id),
+                "subtitle": subtitle,
+                "status": status,
+                "downloaded_bytes": int(md.get("downloaded_bytes") or 0),
+                "total_bytes": int(md.get("total_bytes") or 0),
+                "remaining_bytes": int(md.get("remaining_bytes") or 0),
+                "pct": float(md.get("pct") or 0.0),
+                "speed_mbps": float(md.get("speed_mbps") or 0.0),
+                "eta_sec": md.get("eta_sec"),
+                "file_index": f_idx,
+                "total_files": f_tot,
+                "current_file": cur_file,
+                "can_cancel": status == "downloading",
+                "can_retry": status in ("canceled", "failed"),
+                "updated_at": float(md.get("updated_at") or 0.0),
+                "error": md.get("error"),
+            }
+        )
+
+    for cd in civitai_download_manager.list_downloads():
+        dl_id = str(cd.get("download_id") or "")
+        status = str(cd.get("status") or "downloading")
+        fname = str(cd.get("filename") or "")
+        sub = str(cd.get("target_subdir") or "")
+        subtitle = f"{fname} → {sub}" if (fname and sub) else fname
+        if status == "canceled":
+            subtitle = f"Paused · {fname}" if fname else "Paused"
+        items.append(
+            {
+                "id": dl_id,
+                "kind": "civitai",
+                "name": str(cd.get("name") or fname or dl_id),
+                "subtitle": subtitle,
+                "status": status,
+                "downloaded_bytes": int(cd.get("downloaded_bytes") or 0),
+                "total_bytes": int(cd.get("total_bytes") or 0),
+                "remaining_bytes": int(cd.get("remaining_bytes") or 0),
+                "pct": float(cd.get("pct") or 0.0),
+                "speed_mbps": float(cd.get("speed_mbps") or 0.0),
+                "eta_sec": cd.get("eta_sec"),
+                "file_index": 1,
+                "total_files": 1,
+                "current_file": fname,
+                "can_cancel": status == "downloading",
+                "can_retry": False,
+                "updated_at": float(cd.get("updated_at") or 0.0),
+                "error": cd.get("error"),
+            }
+        )
+
+    ollama_st = ollama_pull_manager.get_state()
+    o_raw_status = str(ollama_st.get("status") or "idle")
+    if o_raw_status != "idle" and ollama_st.get("model"):
+        o_status = "downloading" if o_raw_status == "pulling" else o_raw_status
+        items.append(
+            {
+                "id": f"ollama:{ollama_st['model']}",
+                "kind": "ollama",
+                "name": f"AI Director ({ollama_st['model']})",
+                "subtitle": str(ollama_st.get("message") or ""),
+                "status": o_status,
+                "downloaded_bytes": int(ollama_st.get("downloaded_bytes") or 0),
+                "total_bytes": int(ollama_st.get("total_bytes") or 0),
+                "remaining_bytes": int(ollama_st.get("remaining_bytes") or 0),
+                "pct": float(ollama_st.get("pct") or 0.0),
+                "speed_mbps": float(ollama_st.get("speed_mbps") or 0.0),
+                "eta_sec": ollama_st.get("eta_sec"),
+                "file_index": 1,
+                "total_files": 1,
+                "current_file": str(ollama_st.get("model") or ""),
+                "can_cancel": False,
+                "can_retry": False,
+                "updated_at": float(ollama_st.get("updated_at") or 0.0),
+                "error": ollama_st.get("error"),
+            }
+        )
+
+    rank = {"downloading": 0, "failed": 1, "canceled": 2, "completed": 3}
+    items.sort(key=lambda x: (rank.get(x["status"], 9), -float(x.get("updated_at") or 0.0), x["name"].lower()))
+
+    active = [i for i in items if i["status"] == "downloading"]
+    completed_cnt = sum(1 for i in items if i["status"] == "completed")
+    failed_cnt = sum(1 for i in items if i["status"] == "failed")
+    canceled_cnt = sum(1 for i in items if i["status"] == "canceled")
+
+    if active:
+        tot_bytes = sum(i["total_bytes"] for i in active)
+        done_bytes = sum(i["downloaded_bytes"] for i in active)
+        rem_bytes = sum(i["remaining_bytes"] for i in active)
+        comb_speed = round(sum(i["speed_mbps"] for i in active), 2)
+        if tot_bytes > 0:
+            overall_pct = round(min(100.0, (done_bytes / tot_bytes) * 100.0), 1)
+        else:
+            overall_pct = round(sum(i["pct"] for i in active) / len(active), 1)
+        overall_eta: float | None = (
+            round(rem_bytes / (comb_speed * 1024.0 * 1024.0), 1)
+            if comb_speed > 0.01 and rem_bytes > 0
+            else None
+        )
+    else:
+        tot_bytes = sum(i["total_bytes"] for i in items)
+        done_bytes = sum(i["downloaded_bytes"] for i in items)
+        rem_bytes = sum(i["remaining_bytes"] for i in items)
+        comb_speed = 0.0
+        overall_pct = 100.0 if (completed_cnt > 0 and failed_cnt == 0 and canceled_cnt == 0) else 0.0
+        overall_eta = 0.0 if (completed_cnt > 0 and failed_cnt == 0 and canceled_cnt == 0) else None
+
+    return {
+        "active_count": len(active),
+        "completed_count": completed_cnt,
+        "failed_count": failed_cnt,
+        "canceled_count": canceled_cnt,
+        "total_bytes": tot_bytes,
+        "downloaded_bytes": done_bytes,
+        "remaining_bytes": rem_bytes,
+        "pct": overall_pct,
+        "speed_mbps": comb_speed,
+        "eta_sec": overall_eta,
+        "items": items,
+    }
+
+
+@app.get("/api/downloads")
+async def api_downloads_status() -> dict[str, Any]:
+    return await asyncio.to_thread(_build_downloads_summary)
+
+
+@app.post("/api/downloads/clear-finished")
+async def api_downloads_clear_finished() -> dict[str, Any]:
+    cleared = (
+        await asyncio.to_thread(download_manager.clear_finished)
+        + await asyncio.to_thread(civitai_download_manager.clear_finished)
+        + await asyncio.to_thread(ollama_pull_manager.clear_finished)
+    )
+    return {
+        "cleared": cleared,
+        "downloads": await asyncio.to_thread(_build_downloads_summary),
+    }
+
+
 @app.get("/api/generate/status")
 async def api_generate_status() -> dict[str, Any]:
     running = await asyncio.to_thread(is_comfyui_reachable)
@@ -2085,6 +2246,7 @@ async def api_generate_status() -> dict[str, Any]:
     checkpoints = await asyncio.to_thread(list_custom_checkpoints, COMFYUI_DIR)
     starter_packs = await asyncio.to_thread(get_starter_packs, COMFYUI_DIR)
     civitai_key = await asyncio.to_thread(get_civitai_key_status, engine.workspace_dir)
+    downloads_summary = await asyncio.to_thread(_build_downloads_summary)
     return {
         "comfyui_url": COMFYUI_URL,
         "comfyui_dir": str(COMFYUI_DIR),
@@ -2108,6 +2270,7 @@ async def api_generate_status() -> dict[str, Any]:
         "loras": loras,
         "checkpoints": checkpoints,
         "starter_packs": starter_packs,
+        "downloads": downloads_summary,
         "civitai": {
             **civitai_key,
             "downloads": civitai_download_manager.list_downloads(),

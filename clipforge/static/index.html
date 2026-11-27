@@ -47,6 +47,76 @@
       <button id="btnClearTimeline" class="btn btn-ghost" title="Clear Timeline">✕ Clear</button>
       <a id="btnDownloadRender" class="btn btn-secondary hidden" href="/api/render/download" download>⬇ Download MP4</a>
       <button id="btnRender" class="btn btn-primary">▶ Export / Render MP4</button>
+
+      <!-- Top-Right Downloads Progress Circle + Hover Quick-View + Click Detailed Breakdown -->
+      <div id="downloadsAnchor" class="downloads-anchor">
+        <button id="btnDownloadsCircle" class="downloads-circle-btn" type="button" aria-label="Downloads & install progress" aria-expanded="false">
+          <svg class="downloads-ring-svg" viewBox="0 0 36 36" aria-hidden="true">
+            <circle class="downloads-ring-track" cx="18" cy="18" r="15"></circle>
+            <circle id="downloadsRingArc" class="downloads-ring-arc" cx="18" cy="18" r="15" stroke-dasharray="94.25" stroke-dashoffset="94.25"></circle>
+          </svg>
+          <span id="downloadsCircleCenter" class="downloads-circle-center">
+            <svg class="downloads-arrow-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 2.5V10.5M8 10.5L4.75 7.25M8 10.5L11.25 7.25M3 13.25H13" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+          <span id="downloadsCircleBadge" class="downloads-circle-badge hidden">0</span>
+        </button>
+
+        <!-- Hover Quick-View Card -->
+        <div id="downloadsHoverCard" class="downloads-popover downloads-hover-card hidden" role="tooltip">
+          <div id="downloadsHoverBody"></div>
+        </div>
+
+        <!-- Click Detailed Breakdown Panel -->
+        <div id="downloadsDetailPanel" class="downloads-popover downloads-detail-panel hidden" role="dialog" aria-label="Downloads breakdown">
+          <div class="downloads-detail-header">
+            <div class="downloads-detail-title-wrap">
+              <span class="downloads-detail-title">⬇ Downloads &amp; Installs</span>
+              <span id="downloadsDetailStatusPill" class="downloads-status-pill">Idle</span>
+            </div>
+            <div class="downloads-detail-header-actions">
+              <button id="btnClearFinishedDownloads" class="btn btn-ghost btn-xs hidden" type="button">Clear done</button>
+              <button id="btnCloseDownloadsDetail" class="btn btn-ghost btn-xs" type="button" title="Close">✕</button>
+            </div>
+          </div>
+
+          <div id="downloadsOverallCard" class="downloads-overall-card hidden">
+            <div class="downloads-overall-top">
+              <span>Overall Progress</span>
+              <span id="downloadsOverallPct" class="downloads-overall-pct">0%</span>
+            </div>
+            <div class="downloads-progress-track">
+              <div id="downloadsOverallBar" class="downloads-progress-fill" style="width:0%"></div>
+            </div>
+            <div class="downloads-metrics-grid">
+              <div class="downloads-metric-tile">
+                <div class="downloads-metric-label">SPEED</div>
+                <div id="downloadsMetricSpeed" class="downloads-metric-val speed">—</div>
+              </div>
+              <div class="downloads-metric-tile">
+                <div class="downloads-metric-label">EST. TIME</div>
+                <div id="downloadsMetricEta" class="downloads-metric-val eta">—</div>
+              </div>
+              <div class="downloads-metric-tile">
+                <div class="downloads-metric-label">DOWNLOADED</div>
+                <div id="downloadsMetricDone" class="downloads-metric-val done">0 B</div>
+              </div>
+              <div class="downloads-metric-tile">
+                <div class="downloads-metric-label">REMAINING</div>
+                <div id="downloadsMetricLeft" class="downloads-metric-val left">0 B</div>
+              </div>
+            </div>
+          </div>
+
+          <div id="downloadsItemsList" class="downloads-items-list"></div>
+
+          <div class="downloads-detail-footer">
+            <button id="btnDownloadsOpenModels" class="btn btn-secondary btn-xs" type="button">📦 Models &amp; Packs</button>
+            <span id="downloadsFooterReadyText" class="downloads-footer-ready">0/0 ready</span>
+          </div>
+        </div>
+      </div>
     </div>
   </header>
 

@@ -1848,6 +1848,8 @@ class DownloadState:
     total_bytes: int = 0
     speed_mbps: float = 0.0
     error: str | None = None
+    started_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
     cancel_event: threading.Event = field(default_factory=threading.Event)
 
 
@@ -1866,23 +1868,57 @@ class ModelDownloadManager:
                 self._file_locks[local_rel] = threading.Lock()
             return self._file_locks[local_rel]
 
+    @staticmethod
+    def _serialize_state(st: DownloadState) -> dict[str, Any]:
+        total = max(0, int(st.total_bytes))
+        done = max(0, int(st.downloaded_bytes))
+        if total > 0:
+            done = min(done, total)
+        remaining = max(0, total - done)
+        pct = round((done / total) * 100.0, 1) if total > 0 else (100.0 if st.status == "completed" else 0.0)
+        spd = max(0.0, float(st.speed_mbps)) if st.status == "downloading" else 0.0
+        eta_sec: float | None = None
+        if st.status == "completed":
+            eta_sec = 0.0
+        elif st.status == "downloading" and spd > 0.01 and remaining > 0:
+            eta_sec = round(remaining / (spd * 1024.0 * 1024.0), 1)
+        return {
+            "model_id": st.model_id,
+            "display_name": str(MODEL_SPECS.get(st.model_id, {}).get("display_name") or st.model_id),
+            "status": st.status,
+            "current_file": st.current_file,
+            "file_index": st.file_index,
+            "total_files": st.total_files,
+            "downloaded_bytes": done,
+            "total_bytes": total,
+            "remaining_bytes": remaining,
+            "downloaded_gb": round(done / (1024**3), 2),
+            "total_gb": round(total / (1024**3), 2),
+            "pct": min(100.0, pct),
+            "speed_mbps": round(spd, 2),
+            "eta_sec": eta_sec,
+            "started_at": st.started_at,
+            "updated_at": st.updated_at,
+            "error": st.error,
+        }
+
     def get_state_dict(self, model_id: str) -> dict[str, Any] | None:
         with self._lock:
             st = self._states.get(model_id)
             if not st:
                 return None
-            pct = round((st.downloaded_bytes / st.total_bytes) * 100, 1) if st.total_bytes > 0 else 0.0
-            return {
-                "status": st.status,
-                "current_file": st.current_file,
-                "file_index": st.file_index,
-                "total_files": st.total_files,
-                "downloaded_gb": round(st.downloaded_bytes / (1024**3), 2),
-                "total_gb": round(st.total_bytes / (1024**3), 2),
-                "pct": min(100.0, pct),
-                "speed_mbps": round(st.speed_mbps, 1),
-                "error": st.error,
-            }
+            return self._serialize_state(st)
+
+    def list_downloads(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [self._serialize_state(st) for st in self._states.values() if st.status != "idle"]
+
+    def clear_finished(self) -> int:
+        with self._lock:
+            remove_ids = [mid for mid, st in self._states.items() if st.status in ("completed", "failed", "canceled")]
+            for mid in remove_ids:
+                del self._states[mid]
+            return len(remove_ids)
 
     def cancel_download(self, model_id: str) -> bool:
         with self._lock:
@@ -1890,6 +1926,8 @@ class ModelDownloadManager:
             if st and st.status == "downloading":
                 st.cancel_event.set()
                 st.status = "canceled"
+                st.speed_mbps = 0.0
+                st.updated_at = time.time()
                 return True
             return False
 
@@ -1903,11 +1941,14 @@ class ModelDownloadManager:
                 return self.get_state_dict(model_id) or {}
             spec = MODEL_SPECS[model_id]
             est_total = int(sum(f["size_gb"] for f in spec["files"]) * (1024**3))
+            now_ts = time.time()
             st = DownloadState(
                 model_id=model_id,
                 status="downloading",
                 total_files=len(spec["files"]),
                 total_bytes=est_total,
+                started_at=now_ts,
+                updated_at=now_ts,
             )
             self._states[model_id] = st
 
@@ -2007,7 +2048,8 @@ class ModelDownloadManager:
                                         spd = (bytes_since / (1024 * 1024)) / dt
                                         with self._lock:
                                             st.downloaded_bytes = completed_bytes + written_file
-                                            st.speed_mbps = spd
+                                            st.speed_mbps = spd if st.speed_mbps <= 0.01 else (0.35 * spd + 0.65 * st.speed_mbps)
+                                            st.updated_at = time.time()
                                         t_last = now
                                         bytes_since = 0
 
@@ -2015,17 +2057,21 @@ class ModelDownloadManager:
                     completed_bytes += dest.stat().st_size
                     with self._lock:
                         st.downloaded_bytes = completed_bytes
+                        st.updated_at = time.time()
 
             with self._lock:
                 st.status = "completed"
                 st.downloaded_bytes = st.total_bytes
                 st.speed_mbps = 0.0
                 st.current_file = ""
+                st.updated_at = time.time()
         except Exception as exc:
             with self._lock:
                 if not st.cancel_event.is_set():
                     st.status = "failed"
+                    st.speed_mbps = 0.0
                     st.error = str(exc)
+                    st.updated_at = time.time()
 
 
 download_manager = ModelDownloadManager()

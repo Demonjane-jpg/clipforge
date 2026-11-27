@@ -603,6 +603,8 @@ class CivitaiDownloadState:
     error: str | None = None
     dest_path: str = ""
     trained_words: list[str] = field(default_factory=list)
+    started_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
     cancel_event: threading.Event = field(default_factory=threading.Event)
 
 
@@ -618,7 +620,18 @@ class CivitaiDownloadManager:
         with self._lock:
             out: list[dict[str, Any]] = []
             for st in self._states.values():
-                pct = round((st.downloaded_bytes / st.total_bytes) * 100.0, 1) if st.total_bytes > 0 else 0.0
+                total = max(0, int(st.total_bytes))
+                done = max(0, int(st.downloaded_bytes))
+                if total > 0:
+                    done = min(done, total)
+                remaining = max(0, total - done)
+                pct = round((done / total) * 100.0, 1) if total > 0 else (100.0 if st.status == "completed" else 0.0)
+                spd = max(0.0, float(st.speed_mbps)) if st.status == "downloading" else 0.0
+                eta_sec: float | None = None
+                if st.status == "completed":
+                    eta_sec = 0.0
+                elif st.status == "downloading" and spd > 0.01 and remaining > 0:
+                    eta_sec = round(remaining / (spd * 1024.0 * 1024.0), 1)
                 out.append(
                     {
                         "download_id": st.download_id,
@@ -628,10 +641,16 @@ class CivitaiDownloadManager:
                         "model_type": st.model_type,
                         "base_model": st.base_model,
                         "status": st.status,
-                        "downloaded_mb": round(st.downloaded_bytes / (1024 * 1024), 1),
-                        "total_mb": round(st.total_bytes / (1024 * 1024), 1),
+                        "downloaded_bytes": done,
+                        "total_bytes": total,
+                        "remaining_bytes": remaining,
+                        "downloaded_mb": round(done / (1024 * 1024), 1),
+                        "total_mb": round(total / (1024 * 1024), 1),
                         "pct": min(100.0, pct),
-                        "speed_mbps": round(st.speed_mbps, 1),
+                        "speed_mbps": round(spd, 2),
+                        "eta_sec": eta_sec,
+                        "started_at": st.started_at,
+                        "updated_at": st.updated_at,
                         "error": st.error,
                         "dest_path": st.dest_path,
                         "trained_words": st.trained_words,
@@ -639,12 +658,21 @@ class CivitaiDownloadManager:
                 )
             return out
 
+    def clear_finished(self) -> int:
+        with self._lock:
+            remove_ids = [did for did, st in self._states.items() if st.status in ("completed", "failed", "canceled")]
+            for did in remove_ids:
+                del self._states[did]
+            return len(remove_ids)
+
     def cancel(self, download_id: str) -> bool:
         with self._lock:
             st = self._states.get(download_id)
             if st and st.status == "downloading":
                 st.cancel_event.set()
                 st.status = "canceled"
+                st.speed_mbps = 0.0
+                st.updated_at = time.time()
                 return True
             return False
 
@@ -786,7 +814,8 @@ class CivitaiDownloadManager:
                                     spd = (bytes_since / (1024 * 1024)) / dt
                                     with self._lock:
                                         st.downloaded_bytes = written
-                                        st.speed_mbps = spd
+                                        st.speed_mbps = spd if st.speed_mbps <= 0.01 else (0.35 * spd + 0.65 * st.speed_mbps)
+                                        st.updated_at = time.time()
                                     t_last = now
                                     bytes_since = 0
                         part.replace(dest)
@@ -798,11 +827,14 @@ class CivitaiDownloadManager:
                 st.total_bytes = max(st.total_bytes, final_sz)
                 st.speed_mbps = 0.0
                 st.status = "completed"
+                st.updated_at = time.time()
         except Exception as exc:
             with self._lock:
                 if not st.cancel_event.is_set():
                     st.status = "failed"
+                    st.speed_mbps = 0.0
                     st.error = str(exc)
+                    st.updated_at = time.time()
 
     def _register_triggers(self, st: CivitaiDownloadState, triggers_file: Path | None) -> None:
         if triggers_file and st.target_subdir == "loras" and st.trained_words:

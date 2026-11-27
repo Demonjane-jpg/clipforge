@@ -81,6 +81,12 @@ class OllamaPullManager:
             "status": "idle",
             "model": "",
             "pct": 0.0,
+            "downloaded_bytes": 0,
+            "total_bytes": 0,
+            "remaining_bytes": 0,
+            "speed_mbps": 0.0,
+            "eta_sec": None,
+            "updated_at": 0.0,
             "message": "",
             "error": None,
         }
@@ -88,6 +94,25 @@ class OllamaPullManager:
     def get_state(self) -> dict[str, Any]:
         with self._lock:
             return dict(self._state)
+
+    def clear_finished(self) -> int:
+        with self._lock:
+            if self._state.get("status") in ("completed", "failed"):
+                self._state = {
+                    "status": "idle",
+                    "model": "",
+                    "pct": 0.0,
+                    "downloaded_bytes": 0,
+                    "total_bytes": 0,
+                    "remaining_bytes": 0,
+                    "speed_mbps": 0.0,
+                    "eta_sec": None,
+                    "updated_at": 0.0,
+                    "message": "",
+                    "error": None,
+                }
+                return 1
+            return 0
 
     def start_pull(self, model_tag: str, endpoint: str | None = None) -> dict[str, Any]:
         tag = (model_tag or RECOMMENDED_UNCENSORED_OLLAMA_MODEL).strip()
@@ -112,6 +137,12 @@ class OllamaPullManager:
                 "status": "pulling",
                 "model": tag,
                 "pct": 1.0,
+                "downloaded_bytes": 0,
+                "total_bytes": 0,
+                "remaining_bytes": 0,
+                "speed_mbps": 0.0,
+                "eta_sec": None,
+                "updated_at": time.time(),
                 "message": f"Starting Ollama pull for {tag}...",
                 "error": None,
             }
@@ -122,6 +153,9 @@ class OllamaPullManager:
 
     def _worker(self, ollama_root: str, tag: str) -> None:
         try:
+            t_last = time.perf_counter()
+            last_done = 0
+            ema_spd = 0.0
             with httpx.Client(timeout=httpx.Timeout(30.0, read=120.0)) as client:
                 with client.stream(
                     "POST",
@@ -143,16 +177,48 @@ class OllamaPullManager:
                         total = int(pkt.get("total") or 0)
                         done = int(pkt.get("completed") or 0)
                         pct = round((done / total) * 100, 1) if total > 0 else self._state.get("pct", 5.0)
+                        now = time.perf_counter()
+                        dt = now - t_last
+                        if total > 0 and done >= last_done and dt >= 0.35:
+                            inst = ((done - last_done) / (1024.0 * 1024.0)) / dt
+                            ema_spd = inst if ema_spd <= 0.01 else (0.35 * inst + 0.65 * ema_spd)
+                            t_last = now
+                            last_done = done
+                        elif done < last_done:
+                            last_done = done
+                            t_last = now
+                        remaining = max(0, total - done) if total > 0 else 0
+                        eta_sec = (
+                            round(remaining / (ema_spd * 1024.0 * 1024.0), 1)
+                            if ema_spd > 0.01 and remaining > 0
+                            else None
+                        )
                         with self._lock:
                             self._state["message"] = st_txt
                             self._state["pct"] = min(99.5, pct)
+                            if total > 0:
+                                self._state["downloaded_bytes"] = min(done, total)
+                                self._state["total_bytes"] = total
+                                self._state["remaining_bytes"] = remaining
+                            self._state["speed_mbps"] = round(ema_spd, 2)
+                            self._state["eta_sec"] = eta_sec
+                            self._state["updated_at"] = time.time()
             with self._lock:
                 self._state["status"] = "completed"
                 self._state["pct"] = 100.0
+                if self._state.get("total_bytes"):
+                    self._state["downloaded_bytes"] = self._state["total_bytes"]
+                    self._state["remaining_bytes"] = 0
+                self._state["speed_mbps"] = 0.0
+                self._state["eta_sec"] = 0.0
+                self._state["updated_at"] = time.time()
                 self._state["message"] = f"Installed {tag} cleanly."
         except Exception as exc:
             with self._lock:
                 self._state["status"] = "failed"
+                self._state["speed_mbps"] = 0.0
+                self._state["eta_sec"] = None
+                self._state["updated_at"] = time.time()
                 self._state["error"] = str(exc)
                 self._state["message"] = str(exc)
 

@@ -48,6 +48,7 @@ pub enum ApiCommand {
     StartComfyUi,
     DownloadModel(String),
     CancelDownload(String),
+    ClearFinishedDownloads,
     DownloadStarterPack(String),
     SearchCivitai {
         query: String,
@@ -672,6 +673,14 @@ fn execute_command(base: &str, tok: &str, cmd: ApiCommand, tx: &Sender<ApiEvent>
                         message: format!("Paused download for {model_id} (.part saved)."),
                         kind: ToastKind::Warning,
                     });
+                    execute_command(base, tok, ApiCommand::RefreshGenStatus, tx);
+                }
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::ClearFinishedDownloads => {
+            match post_json_val(base, tok, "/api/downloads/clear-finished", &json!({}), 15) {
+                Ok(_) => {
                     execute_command(base, tok, ApiCommand::RefreshGenStatus, tx);
                 }
                 Err(e) => emit_err(tx, e),

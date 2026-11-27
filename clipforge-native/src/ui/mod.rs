@@ -1,3 +1,4 @@
+pub mod downloads;
 pub mod modals;
 pub mod panels;
 pub mod simple;
@@ -12,6 +13,9 @@ use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke
 use serde_json::json;
 
 pub fn render_main_layout(app: &mut ClipForgeApp, ctx: &egui::Context) {
+    let mut dl_circle_hovered = false;
+    let mut dl_circle_clicked = false;
+
     // 1. Top Command Bar
     egui::TopBottomPanel::top("top_bar")
         .exact_height(46.0)
@@ -106,6 +110,10 @@ pub fn render_main_layout(app: &mut ClipForgeApp, ctx: &egui::Context) {
 
                 // Right-aligned actions
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (hov, clk) = downloads::render_downloads_circle(app, ui);
+                    dl_circle_hovered = hov;
+                    dl_circle_clicked = clk;
+
                     if app.ui_mode == UiMode::Pro {
                         if ui.add(primary_button("🎬 Render MP4")).clicked() {
                             app.show_render_modal = true;
@@ -343,8 +351,9 @@ pub fn render_main_layout(app: &mut ClipForgeApp, ctx: &egui::Context) {
         });
     } // end Pro NLE mode
 
-    // 6. Modals
+    // 6. Modals & Top-Right Downloads Overlays
     modals::render_all_modals(app, ctx);
+    downloads::render_downloads_overlays(app, ctx, dl_circle_hovered, dl_circle_clicked);
 
     // 7. Animated Floating Toast Notifications (smooth slide-in + fade-out overlay)
     if !app.toasts.is_empty() {

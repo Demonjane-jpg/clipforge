@@ -1451,6 +1451,84 @@ def test_suno_speech_workflow_and_music_mix(tmp_path: Path, monkeypatch) -> None
         assert r_spk.json()["job_id"]
 
 
+def test_unified_downloads_summary_and_clear_finished(tmp_path: Path, monkeypatch) -> None:
+    """Verify unified downloads telemetry (speed, ETA, downloaded/remaining bytes) and clear-finished endpoint."""
+    from clipforge import civitai, director, generator
+
+    ws = tmp_path / "ws_downloads"
+    eng = ProjectEngine(workspace_dir=ws)
+    monkeypatch.setattr(web_server, "engine", eng)
+
+    dm = generator.ModelDownloadManager(comfy_dir=tmp_path / "comfy")
+    cm = civitai.CivitaiDownloadManager(comfy_dir=tmp_path / "comfy")
+    om = director.OllamaPullManager()
+    monkeypatch.setattr(web_server, "download_manager", dm)
+    monkeypatch.setattr(web_server, "civitai_download_manager", cm)
+    monkeypatch.setattr(web_server, "ollama_pull_manager", om)
+
+    # Seed 1 active built-in model download (400 MiB / 1000 MiB at 20 MB/s -> 600 MiB left, ETA 30s)
+    mb = 1024 * 1024
+    dm._states["z_image_turbo"] = generator.DownloadState(
+        model_id="z_image_turbo",
+        status="downloading",
+        current_file="z_image_turbo.gguf",
+        file_index=2,
+        total_files=3,
+        downloaded_bytes=400 * mb,
+        total_bytes=1000 * mb,
+        speed_mbps=20.0,
+    )
+    # Seed 1 active CivitAI download (100 MiB / 500 MiB at 10 MB/s -> 400 MiB left, ETA 40s)
+    cm._states["civitai_99"] = civitai.CivitaiDownloadState(
+        download_id="civitai_99",
+        name="Neon Cinema LoRA",
+        filename="neon_cinema.safetensors",
+        target_subdir="loras",
+        model_type="LORA",
+        base_model="ZImageTurbo",
+        status="downloading",
+        downloaded_bytes=100 * mb,
+        total_bytes=500 * mb,
+        speed_mbps=10.0,
+    )
+    # Seed 1 completed model download
+    dm._states["face_swap"] = generator.DownloadState(
+        model_id="face_swap",
+        status="completed",
+        file_index=2,
+        total_files=2,
+        downloaded_bytes=250 * mb,
+        total_bytes=250 * mb,
+        speed_mbps=0.0,
+    )
+
+    client = TestClient(web_server.app)
+    token = re.search(r'<meta name="clipforge-token" content="([^"]+)"', client.get("/").text).group(1)
+    hdrs = {"X-ClipForge-Token": token}
+
+    r_dl = client.get("/api/downloads", headers=hdrs)
+    assert r_dl.status_code == 200
+    dl = r_dl.json()
+    assert dl["active_count"] == 2
+    assert dl["completed_count"] == 1
+    assert dl["downloaded_bytes"] == 500 * mb
+    assert dl["total_bytes"] == 1500 * mb
+    assert dl["remaining_bytes"] == 1000 * mb
+    assert dl["pct"] == pytest.approx(33.3, abs=0.2)
+    assert dl["speed_mbps"] == pytest.approx(30.0, abs=0.1)
+    assert dl["eta_sec"] == pytest.approx(33.3, abs=0.3)
+    assert [it["status"] for it in dl["items"]] == ["downloading", "downloading", "completed"]
+
+    # Active downloads must remain after clearing finished history
+    r_clr = client.post("/api/downloads/clear-finished", headers=hdrs)
+    assert r_clr.status_code == 200
+    assert r_clr.json()["cleared"] == 1
+    assert r_clr.json()["downloads"]["active_count"] == 2
+    assert r_clr.json()["downloads"]["completed_count"] == 0
+    assert len(r_clr.json()["downloads"]["items"]) == 2
+
+
+
 
 
 
