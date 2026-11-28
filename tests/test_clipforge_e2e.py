@@ -1847,6 +1847,220 @@ def test_starter_pack_comfyui_detection_fast_status_and_no_false_net_retry(tmp_p
     assert dt < 2.0
 
 
+def test_multivendor_hardware_providers_and_honest_unavailable_telemetry(tmp_path: Path, monkeypatch) -> None:
+    """Verify NVIDIA, AMD, Intel, Apple, and generic DRM monitoring providers and honest None/Unavailable reporting."""
+    from clipforge.hardware_monitor import (
+        HardwareMonitor,
+        _AmdRocmSmiProvider,
+        _IntelXpuSmiProvider,
+        _LinuxDrmSysfsProvider,
+        _MacOsGpuProvider,
+        _NvidiaProvider,
+        _WindowsWddmProvider,
+        _empty_gpu_sample,
+        _finalize_gpu_sample,
+        _pick_primary_gpu,
+    )
+
+    # 1. NVIDIA nvidia-smi parser treats [N/A] / [Not Supported] honestly as None (never 0.0)
+    nv_parsed = _NvidiaProvider.parse_nvidia_smi_csv(
+        "NVIDIA GeForce RTX 4090, 42, 6144, 24564, 58, [N/A], 450.0, [Not Supported], 566.36\n"
+    )
+    assert len(nv_parsed) == 1
+    assert nv_parsed[0]["vendor"] == "NVIDIA"
+    assert nv_parsed[0]["provider"] == "nvidia-smi"
+    assert nv_parsed[0]["util_pct"] == 42.0
+    assert nv_parsed[0]["vram_total_mb"] == 24564.0
+    assert nv_parsed[0]["power_w"] is None
+    assert nv_parsed[0]["fan_pct"] is None
+    assert "power_w" in nv_parsed[0]["unavailable_notes"]
+
+    # 2. Linux DRM/sysfs provider: AMD (amdgpu), Intel (i915 without busy/VRAM), and Other DRM GPU
+    fake_drm = tmp_path / "drm"
+    # card0: Intel integrated GPU (no gpu_busy_percent, no dedicated VRAM -> must stay None!)
+    c0_dev = fake_drm / "card0" / "device"
+    c0_dev.mkdir(parents=True)
+    (c0_dev / "vendor").write_text("0x8086\n", encoding="utf-8")
+    (c0_dev / "uevent").write_text("DRIVER=i915\n", encoding="utf-8")
+    (c0_dev / "product_name").write_text("Intel UHD Graphics 770\n", encoding="utf-8")
+
+    # card1: AMD discrete Radeon RX 7900 XTX with full amdgpu sysfs + hwmon
+    c1_dev = fake_drm / "card1" / "device"
+    c1_hw = c1_dev / "hwmon" / "hwmon0"
+    c1_hw.mkdir(parents=True)
+    (c1_dev / "vendor").write_text("0x1002\n", encoding="utf-8")
+    (c1_dev / "uevent").write_text("DRIVER=amdgpu\n", encoding="utf-8")
+    (c1_dev / "product_name").write_text("AMD Radeon RX 7900 XTX\n", encoding="utf-8")
+    (c1_dev / "gpu_busy_percent").write_text("67\n", encoding="utf-8")
+    (c1_dev / "mem_info_vram_used").write_text(str(8 * 1024**3), encoding="utf-8")
+    (c1_dev / "mem_info_vram_total").write_text(str(24 * 1024**3), encoding="utf-8")
+    (c1_hw / "temp1_input").write_text("63000\n", encoding="utf-8")
+    (c1_hw / "power1_average").write_text("215000000\n", encoding="utf-8")
+    (c1_hw / "power1_cap").write_text("355000000\n", encoding="utf-8")
+    (c1_hw / "pwm1").write_text("128\n", encoding="utf-8")
+    (c1_hw / "pwm1_max").write_text("255\n", encoding="utf-8")
+
+    # card2: Other DRM GPU (ARM Panfrost)
+    c2_dev = fake_drm / "card2" / "device"
+    c2_dev.mkdir(parents=True)
+    (c2_dev / "vendor").write_text("0x13b5\n", encoding="utf-8")
+    (c2_dev / "uevent").write_text("DRIVER=panfrost\n", encoding="utf-8")
+    (c2_dev / "product_name").write_text("ARM Mali-G610\n", encoding="utf-8")
+
+    drm_gpus = _LinuxDrmSysfsProvider(drm_root=fake_drm).sample_all()
+    assert len(drm_gpus) == 3
+    by_vendor = {g["vendor"]: g for g in drm_gpus}
+
+    assert by_vendor["AMD"]["provider"] == "Linux DRM/sysfs (amdgpu)"
+    assert by_vendor["AMD"]["util_pct"] == 67.0
+    assert by_vendor["AMD"]["vram_total_mb"] == pytest.approx(24576.0, abs=1.0)
+    assert by_vendor["AMD"]["temp_c"] == 63.0
+    assert by_vendor["AMD"]["power_w"] == 215.0
+    assert by_vendor["AMD"]["power_limit_w"] == 355.0
+    assert by_vendor["AMD"]["fan_pct"] == pytest.approx(50.2, abs=0.5)
+
+    # Intel iGPU without sysfs busy/VRAM must return None (NEVER 0.0!)
+    assert by_vendor["Intel"]["provider"] == "Linux DRM/sysfs (i915)"
+    assert by_vendor["Intel"]["util_pct"] is None
+    assert by_vendor["Intel"]["vram_total_mb"] is None
+    assert by_vendor["Intel"]["vram_pct"] is None
+    assert by_vendor["Intel"]["temp_c"] is None
+
+    assert by_vendor["Other"]["provider"] == "Linux DRM/sysfs (panfrost)"
+    assert by_vendor["Other"]["util_pct"] is None
+
+    # Primary GPU selection must pick discrete AMD 24 GB over Intel UHD & Mali
+    primary = _pick_primary_gpu(drm_gpus)
+    assert primary is not None and primary["vendor"] == "AMD"
+
+    # 3. ROCm (rocm-smi & amd-smi) + Intel xpu-smi + Windows WDDM + macOS IOKit parsers
+    rocm = _AmdRocmSmiProvider.parse_rocm_smi_json(
+        json.dumps(
+            {
+                "card0": {
+                    "Card Series": "AMD Radeon RX 7800 XT",
+                    "GPU use (%)": "55",
+                    "VRAM Total Used Memory (B)": str(4 * 1024**3),
+                    "VRAM Total Memory (B)": str(16 * 1024**3),
+                    "Temperature (Sensor edge) (C)": "61.0",
+                    "Average Graphics Package Power (W)": "180.5",
+                }
+            }
+        )
+    )
+    assert len(rocm) == 1 and rocm[0]["vendor"] == "AMD" and rocm[0]["vram_pct"] == 25.0 and rocm[0]["fan_pct"] is None
+
+    xpu_devs = _IntelXpuSmiProvider.parse_xpu_smi_discovery(
+        json.dumps(
+            {
+                "device_list": [
+                    {
+                        "device_id": 0,
+                        "device_name": "Intel Arc A770 Graphics",
+                        "driver_version": "31.0.101",
+                        "memory_physical_size_byte": 16 * 1024**3,
+                    }
+                ]
+            }
+        )
+    )
+    xpu_sample = _IntelXpuSmiProvider.parse_xpu_smi_stats(
+        json.dumps(
+            {
+                "device_level": [
+                    {"metrics_type": "XPUM_STATS_GPU_UTILIZATION", "value": 34.5},
+                    {"metrics_type": "XPUM_STATS_MEMORY_USED", "value": 2048.0},
+                    {"metrics_type": "XPUM_STATS_GPU_CORE_TEMPERATURE", "value": 54.0},
+                ]
+            }
+        ),
+        xpu_devs[0],
+    )
+    assert xpu_sample is not None
+    assert xpu_sample["vendor"] == "Intel"
+    assert xpu_sample["util_pct"] == 34.5
+    assert xpu_sample["power_w"] is None  # Honestly None when absent
+
+    wddm = _WindowsWddmProvider.parse_windows_wddm_payload(
+        {
+            "adapters": [
+                {
+                    "name": "Intel(R) Arc(TM) A770 Graphics",
+                    "pnp_id": "PCI\\VEN_8086&DEV_56A0",
+                    "driver_version": "32.0.101.6078",
+                    "vram_bytes": 16 * 1024**3,
+                }
+            ],
+            "wddm_util_pct": 28.0,
+            "wddm_vram_used_mb": 3072.0,
+            "lhm_gpus": [],
+        }
+    )
+    assert len(wddm) == 1
+    assert wddm[0]["vendor"] == "Intel"
+    assert wddm[0]["provider"] == "Windows WDDM"
+    assert wddm[0]["vram_total_mb"] == pytest.approx(16384.0, abs=1.0)
+    assert wddm[0]["util_pct"] == 28.0
+    assert wddm[0]["temp_c"] is None
+    assert wddm[0]["power_w"] is None
+    assert "Windows WDDM" in wddm[0]["unavailable_notes"]["temp_c"]
+
+    mac_static = _MacOsGpuProvider.parse_system_profiler_json(
+        json.dumps({"SPDisplaysDataType": [{"sppci_model": "Apple M3 Max", "spdisplays_vendor": "sppci_vendor_apple"}]}),
+        unified_ram_mb=36864.0,
+    )
+    assert len(mac_static) == 1 and mac_static[0]["vendor"] == "Apple" and mac_static[0]["unified_memory"] is True
+    mac_io = _MacOsGpuProvider.parse_ioreg_performance_stats(
+        '"PerformanceStatistics" = {"Device Utilization %"=37,"In use system memory"=4294967296}'
+    )
+    assert mac_io["util_pct"] == 37.0 and mac_io["vram_used_mb"] == pytest.approx(4096.0, abs=1.0) and mac_io["temp_c"] is None
+
+    # 4. End-to-end HardwareMonitor with NO GPU / unavailable sensors: never fabricates 0.0 in readings or history!
+    class _UnavailableGpuMonitor:
+        def sample(self):
+            return _finalize_gpu_sample(_empty_gpu_sample()), []
+
+    mon_nogpu = HardwareMonitor(workspace_dir=tmp_path / "ws_nogpu", gpu_monitor=_UnavailableGpuMonitor())
+    mon_nogpu.sample_once(probe_temp=False)
+    snap = mon_nogpu.get_snapshot(include_compatibility=True)
+    assert snap["specs"]["gpu_available"] is False
+    assert snap["specs"]["gpu_provider"] == "None"
+    assert snap["specs"]["vram_total_gb"] is None
+    assert snap["readings"]["gpu_util_pct"] is None
+    assert snap["readings"]["vram_used_gb"] is None
+    assert snap["readings"]["vram_total_gb"] is None
+    assert snap["readings"]["vram_pct"] is None
+    assert snap["readings"]["gpu_temp_c"] is None
+    assert snap["readings"]["gpu_power_w"] is None
+    assert all(pt is None for pt in snap["history"]["gpu_util"])
+    assert all(pt is None for pt in snap["history"]["vram_pct"])
+
+    # 5. AMD 24GB GPU compatibility recognizes full VRAM and includes AMD backend note instead of falsely saying "Requires NVIDIA GPU"
+    class _FakeAmdMonitor:
+        def sample(self):
+            return by_vendor["AMD"], [
+                {
+                    "vendor": "AMD",
+                    "name": "AMD Radeon RX 7900 XTX",
+                    "provider": "Linux DRM/sysfs (amdgpu)",
+                    "driver_version": "amdgpu",
+                    "vram_total_mb": 24576.0,
+                    "is_discrete": True,
+                    "unified_memory": False,
+                    "is_primary": True,
+                }
+            ]
+
+    mon_amd = HardwareMonitor(workspace_dir=tmp_path / "ws_amd", gpu_monitor=_FakeAmdMonitor())
+    snap_amd = mon_amd.get_snapshot(include_compatibility=True)
+    assert snap_amd["specs"]["gpu_vendor"] == "AMD"
+    assert snap_amd["specs"]["gpu_provider"] == "Linux DRM/sysfs (amdgpu)"
+    wan_item = next(c for c in snap_amd["compatibility"] if c["id"] == "wan22_i2v")
+    assert wan_item["status"] == "optimal"
+    assert wan_item["warning"] and "AMD" in wan_item["warning"]
+
+
+
 
 
 

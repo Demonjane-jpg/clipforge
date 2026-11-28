@@ -356,21 +356,53 @@ pub struct HardwareSnapshot {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct DetectedGpuInfo {
+    #[serde(default)]
+    pub vendor: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub driver_version: String,
+    #[serde(default)]
+    pub vram_total_mb: Option<f64>,
+    #[serde(default)]
+    pub is_discrete: bool,
+    #[serde(default)]
+    pub unified_memory: bool,
+    #[serde(default)]
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct HardwareSpecs {
     #[serde(default)]
     pub gpu_name: String,
+    #[serde(default)]
+    pub gpu_vendor: String,
+    #[serde(default)]
+    pub gpu_provider: String,
     #[serde(default)]
     pub gpu_available: bool,
     #[serde(default)]
     pub gpu_driver: String,
     #[serde(default)]
-    pub vram_total_gb: f64,
+    pub gpu_unified_memory: bool,
+    #[serde(default)]
+    pub vram_total_gb: Option<f64>,
+    #[serde(default)]
+    pub gpus: Vec<DetectedGpuInfo>,
     #[serde(default)]
     pub cpu_name: String,
     #[serde(default)]
     pub cpu_threads: usize,
     #[serde(default)]
-    pub ram_total_gb: f64,
+    pub cpu_provider: String,
+    #[serde(default)]
+    pub ram_total_gb: Option<f64>,
+    #[serde(default)]
+    pub ram_provider: String,
     #[serde(default)]
     pub platform: String,
     #[serde(default)]
@@ -400,17 +432,17 @@ pub struct StorageDriveInfo {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct HardwareReadings {
     #[serde(default)]
-    pub gpu_util_pct: f64,
+    pub gpu_util_pct: Option<f64>,
     #[serde(default)]
-    pub vram_used_gb: f64,
+    pub vram_used_gb: Option<f64>,
     #[serde(default)]
-    pub vram_total_gb: f64,
+    pub vram_total_gb: Option<f64>,
     #[serde(default)]
-    pub vram_used_mb: f64,
+    pub vram_used_mb: Option<f64>,
     #[serde(default)]
-    pub vram_total_mb: f64,
+    pub vram_total_mb: Option<f64>,
     #[serde(default)]
-    pub vram_pct: f64,
+    pub vram_pct: Option<f64>,
     #[serde(default)]
     pub gpu_temp_c: Option<f64>,
     #[serde(default)]
@@ -420,17 +452,27 @@ pub struct HardwareReadings {
     #[serde(default)]
     pub gpu_fan_pct: Option<f64>,
     #[serde(default)]
-    pub cpu_util_pct: f64,
+    pub gpu_vendor: String,
+    #[serde(default)]
+    pub gpu_provider: String,
+    #[serde(default)]
+    pub gpu_unavailable_notes: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub cpu_util_pct: Option<f64>,
+    #[serde(default)]
+    pub cpu_provider: String,
     #[serde(default)]
     pub cpu_temp_c: Option<f64>,
     #[serde(default)]
     pub cpu_temp_source: String,
     #[serde(default)]
-    pub ram_used_gb: f64,
+    pub ram_used_gb: Option<f64>,
     #[serde(default)]
-    pub ram_total_gb: f64,
+    pub ram_total_gb: Option<f64>,
     #[serde(default)]
-    pub ram_pct: f64,
+    pub ram_pct: Option<f64>,
+    #[serde(default)]
+    pub ram_provider: String,
     #[serde(default)]
     pub storage: Vec<StorageDriveInfo>,
     #[serde(default)]
@@ -440,17 +482,17 @@ pub struct HardwareReadings {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct HardwareHistorySeries {
     #[serde(default)]
-    pub gpu_util: Vec<f32>,
+    pub gpu_util: Vec<Option<f32>>,
     #[serde(default)]
-    pub vram_pct: Vec<f32>,
+    pub vram_pct: Vec<Option<f32>>,
     #[serde(default)]
-    pub cpu_util: Vec<f32>,
+    pub cpu_util: Vec<Option<f32>>,
     #[serde(default)]
-    pub ram_pct: Vec<f32>,
+    pub ram_pct: Vec<Option<f32>>,
     #[serde(default)]
-    pub gpu_temp: Vec<f32>,
+    pub gpu_temp: Vec<Option<f32>>,
     #[serde(default)]
-    pub gpu_power: Vec<f32>,
+    pub gpu_power: Vec<Option<f32>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -503,11 +545,11 @@ pub struct MemoryFreeResult {
     #[serde(default)]
     pub reason: String,
     #[serde(default)]
-    pub before_vram_mb: f64,
+    pub before_vram_mb: Option<f64>,
     #[serde(default)]
-    pub after_vram_mb: f64,
+    pub after_vram_mb: Option<f64>,
     #[serde(default)]
-    pub freed_vram_mb: f64,
+    pub freed_vram_mb: Option<f64>,
     #[serde(default)]
     pub timestamp: f64,
 }
@@ -533,7 +575,7 @@ pub struct QuickBenchmarkRun {
     #[serde(default)]
     pub gpu_name: String,
     #[serde(default)]
-    pub vram_gb: f64,
+    pub vram_gb: Option<f64>,
     #[serde(default)]
     pub cpu_hash_mbps: f64,
     #[serde(default)]
@@ -559,7 +601,7 @@ pub struct JobBenchmarkEntry {
     #[serde(default)]
     pub duration_sec: f64,
     #[serde(default)]
-    pub vram_used_mb: f64,
+    pub vram_used_mb: Option<f64>,
     #[serde(default)]
     pub gpu_temp_c: Option<f64>,
     #[serde(default)]
