@@ -2055,7 +2055,8 @@ def test_multivendor_hardware_providers_and_honest_unavailable_telemetry(tmp_pat
     snap_amd = mon_amd.get_snapshot(include_compatibility=True)
     assert snap_amd["specs"]["gpu_vendor"] == "AMD"
     assert snap_amd["specs"]["gpu_provider"] == "Linux DRM/sysfs (amdgpu)"
-    wan_item = next(c for c in snap_amd["compatibility"] if c["id"] == "wan22_i2v")
+    compat_amd = mon_amd.build_model_compatibility(ram_gb_override=64.0)
+    wan_item = next(c for c in compat_amd if c["id"] == "wan22_i2v")
     assert wan_item["status"] == "optimal"
     assert wan_item["warning"] and "AMD" in wan_item["warning"]
 
