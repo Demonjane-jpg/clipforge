@@ -1082,6 +1082,7 @@ class ResourceManager:
         vram_gb_override: float | None = None,
         free_vram_gb_override: float | None = None,
         ram_gb_override: float | None = None,
+        free_disk_gb_override: float | None = None,
         vendor_override: str | None = None,
         missing_comfy_override: bool | None = None,
     ) -> dict[str, Any]:
@@ -1140,10 +1141,11 @@ class ResourceManager:
 
         # Check storage & dependencies
         comfy_missing = missing_comfy_override if missing_comfy_override is not None else (not (COMFYUI_DIR / "main.py").is_file() and kind in ("image", "video", "audio"))
-        free_disk_gb: float | None = None
-        drives = hw_snap["readings"].get("storage") or []
-        if drives:
-            free_disk_gb = float(drives[0].get("free_gb") or 0.0)
+        free_disk_gb: float | None = free_disk_gb_override
+        if free_disk_gb is None:
+            drives = hw_snap["readings"].get("storage") or []
+            if drives:
+                free_disk_gb = float(drives[0].get("free_gb") or 0.0)
 
         recs: list[str] = []
         verdict = "likely_compatible"

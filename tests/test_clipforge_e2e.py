@@ -2147,6 +2147,7 @@ def test_clipforge_resource_manager_7tabs_safety_and_sanitized_diagnostics(tmp_p
         vram_gb_override=24.0,
         free_vram_gb_override=20.0,
         ram_gb_override=64.0,
+        free_disk_gb_override=120.0,
         vendor_override="NVIDIA",
         missing_comfy_override=False,
     )
@@ -2159,6 +2160,7 @@ def test_clipforge_resource_manager_7tabs_safety_and_sanitized_diagnostics(tmp_p
         vram_gb_override=12.0,
         free_vram_gb_override=10.0,
         ram_gb_override=32.0,
+        free_disk_gb_override=120.0,
         vendor_override="NVIDIA",
         missing_comfy_override=False,
     )

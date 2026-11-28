@@ -3,7 +3,7 @@ use crate::app::ClipForgeApp;
 use crate::models::HardwareSnapshot;
 use crate::theme::*;
 use crate::ui::resource_manager::{fmt_mem_gb, fmt_mem_mb_opt, progress_bar_slim, truncate_str};
-use egui::{Align, Color32, Layout, RichText};
+use egui::{Align, Color32, Layout, RichText, Stroke};
 
 // ---------------------------------------------------------------------------
 // Tab 3: AI Models Residency & Memory Attribution

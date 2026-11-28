@@ -108,15 +108,15 @@ pub fn render_overview_tab(
                                 (
                                     format!("{w:.0} W"),
                                     if r.cpu_power_w.is_some() {
-                                        "Reported CPU + GPU".into()
+                                        "Reported CPU + GPU".to_string()
                                     } else {
-                                        "Reported GPU power".into()
+                                        "Reported GPU power".to_string()
                                     },
                                     ACCENT_PURPLE,
                                     (w / lim) as f32,
                                 )
                             }
-                            None => ("Unavailable".into(), "No power sensor".into(), TEXT_MUTED, 0.0),
+                            None => ("Unavailable".to_string(), "No power sensor".to_string(), TEXT_MUTED, 0.0_f32),
                         };
                         summary_card(ui, card_w, "POWER", &val, &sub, frac, col);
                     }
