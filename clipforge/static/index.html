@@ -55,7 +55,12 @@
             <circle class="downloads-ring-track" cx="18" cy="18" r="15"></circle>
             <circle id="hardwareRingArc" class="downloads-ring-arc" cx="18" cy="18" r="15" stroke-dasharray="94.25" stroke-dashoffset="94.25"></circle>
           </svg>
-          <span id="hardwareCircleCenter" class="downloads-circle-center">0%</span>
+          <span id="hardwareCircleCenter" class="downloads-circle-center">
+            <svg class="downloads-arrow-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="1.25" y="2.75" width="13.5" height="10.5" rx="2" stroke="currentColor" stroke-width="1.2" opacity="0.8"/>
+              <path id="hardwareWavePath" d="M2.6 8.5H5.2L6.8 4.8L8.9 11.2L10.5 7.1L11.5 8.5H13.4" stroke="#22d3ee" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
         </button>
 
         <div id="hardwareHoverCard" class="downloads-popover downloads-hover-card hidden" role="tooltip">

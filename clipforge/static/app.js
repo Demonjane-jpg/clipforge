@@ -5708,10 +5708,9 @@ function renderHardwareMonitor(hw, partial) {
     el.hardwareRingArc.setAttribute("stroke-dashoffset", (circ * (1 - ringFrac)).toFixed(2));
     el.hardwareRingArc.style.stroke = ringCol;
   }
-  if (el.hardwareCircleCenter) {
-    el.hardwareCircleCenter.textContent = hw.benchmarks?.running
-      ? `${Math.round(hw.benchmarks.pct || 0)}%`
-      : `${Math.round(Math.min(99, primaryPct))}%`;
+  const wavePath = document.getElementById("hardwareWavePath");
+  if (wavePath) {
+    wavePath.setAttribute("stroke", ringCol);
   }
 
   // Hover quick-view

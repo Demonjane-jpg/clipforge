@@ -49,7 +49,6 @@ pub fn render_hardware_circle(app: &mut ClipForgeApp, ui: &mut egui::Ui) -> (boo
     let hw = &app.hardware;
     let r = &hw.readings;
     let has_gpu = hw.specs.gpu_available;
-    let primary_pct = if has_gpu { r.gpu_util_pct } else { r.cpu_util_pct };
     let ring_pct = if has_gpu {
         (r.vram_pct / 100.0) as f32
     } else {
@@ -150,18 +149,28 @@ pub fn render_hardware_circle(app: &mut ClipForgeApp, ui: &mut egui::Ui) -> (boo
         }
     }
 
-    let center_txt = if hw.benchmarks.running {
-        format!("{:.0}%", hw.benchmarks.pct)
-    } else {
-        format!("{:.0}%", primary_pct.clamp(0.0, 99.9))
-    };
-    painter.text(
-        center,
-        Align2::CENTER_CENTER,
-        center_txt,
-        egui::FontId::proportional(9.2),
-        Color32::WHITE,
+    // Windows Task Manager style symbol: compact rounded performance screen with live pulse waveform
+    let frame_rect = Rect::from_center_size(center, Vec2::new(15.2, 11.4));
+    let frame_stroke_col = lerp_color(TEXT_MUTED, Color32::WHITE, 0.35 + hover_t * 0.65);
+    painter.rect_filled(frame_rect, 2.2, Color32::from_rgba_unmultiplied(8, 12, 20, 170));
+    painter.rect_stroke(
+        frame_rect,
+        2.2,
+        Stroke::new(1.15, frame_stroke_col),
+        egui::StrokeKind::Inside,
     );
+
+    let wave_col = lerp_color(accent, Color32::WHITE, hover_t * 0.35);
+    let wave_pts = vec![
+        center + Vec2::new(-5.8, 0.7),
+        center + Vec2::new(-3.0, 0.7),
+        center + Vec2::new(-1.3, -3.5),
+        center + Vec2::new(0.9, 3.4),
+        center + Vec2::new(2.7, -1.2),
+        center + Vec2::new(4.0, 0.7),
+        center + Vec2::new(5.8, 0.7),
+    ];
+    painter.add(Shape::line(wave_pts, Stroke::new(1.6, wave_col)));
 
     if hw.compat_warning_count > 0 && !is_hot_or_bench {
         let dot_c = Pos2::new(rect.right() - 4.5, rect.top() + 4.5);
