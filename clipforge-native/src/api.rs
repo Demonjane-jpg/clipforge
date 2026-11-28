@@ -62,8 +62,18 @@ pub enum ApiCommand {
     RemoveDownloadHistoryItem(String),
     OpenDownloadFolder(String),
     RefreshHardware,
+    RefreshResources { range: String },
     FreeHardwareMemory,
     UpdateHardwareProfile(Value),
+    UpdateMonitoringSettings(Value),
+    UnloadInactiveModels,
+    PinModel { model_id: String, pinned: bool },
+    CheckModelCompat(Value),
+    ProcessAction { proc_id: String, action: String, confirmed: bool },
+    CleanTempStorage,
+    RunDiagnostics,
+    ExportDiagnostics { format: String, range: String },
+    ClearResourceHistory,
     RunHardwareBenchmark,
     ClearHardwareBenchmarks,
     DownloadStarterPack(String),
@@ -120,6 +130,8 @@ pub enum ApiEvent {
     StateUpdated(ProjectSummary),
     GenStatusUpdated(GeneratorStatus),
     HardwareUpdated(HardwareSnapshot),
+    CompatChecked(InteractiveCompatResult),
+    DiagnosticsExported { filename: String, content: String },
     SfxCatalogLoaded(Vec<SfxItem>),
     WsConnected(bool),
     Toast { message: String, kind: ToastKind },
@@ -804,10 +816,146 @@ fn execute_command(base: &str, tok: &str, cmd: ApiCommand, tx: &Sender<ApiEvent>
             }
         }
         ApiCommand::RefreshHardware => {
-            if let Ok(v) = get_json_val(base, tok, "/api/hardware/live", 10) {
+            if let Ok(v) = get_json_val(base, tok, "/api/resources/snapshot?range=60s", 10) {
                 if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(v) {
                     let _ = tx.send(ApiEvent::HardwareUpdated(hw));
                 }
+            }
+        }
+        ApiCommand::RefreshResources { range } => {
+            let p = format!("/api/resources/snapshot?range={}", urlencoding::encode(&range));
+            if let Ok(v) = get_json_val(base, tok, &p, 10) {
+                if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(v) {
+                    let _ = tx.send(ApiEvent::HardwareUpdated(hw));
+                }
+            }
+        }
+        ApiCommand::UpdateMonitoringSettings(body) => {
+            match post_json_val(base, tok, "/api/resources/settings", &body, 15) {
+                Ok(v) => {
+                    if let Some(h) = v.get("hardware") {
+                        if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(h.clone()) {
+                            let _ = tx.send(ApiEvent::HardwareUpdated(hw));
+                        }
+                    }
+                }
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::UnloadInactiveModels => {
+            match post_json_val(base, tok, "/api/resources/models/unload-inactive", &json!({}), 20) {
+                Ok(v) => {
+                    let ok = v.get("result").and_then(|r| r.get("ok")).and_then(|b| b.as_bool()).unwrap_or(false);
+                    let msg = v.get("result").and_then(|r| r.get("message")).and_then(|s| s.as_str()).unwrap_or("Requested model unload.").to_string();
+                    if ok { emit_ok(tx, msg); } else { let _ = tx.send(ApiEvent::Toast { message: msg, kind: ToastKind::Warning }); }
+                    if let Some(h) = v.get("hardware") {
+                        if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(h.clone()) {
+                            let _ = tx.send(ApiEvent::HardwareUpdated(hw));
+                        }
+                    }
+                }
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::PinModel { model_id, pinned } => {
+            let p = format!("/api/resources/models/{}/pin", urlencoding::encode(&model_id));
+            match post_json_val(base, tok, &p, &json!({ "pinned": pinned }), 15) {
+                Ok(v) => {
+                    if let Some(h) = v.get("hardware") {
+                        if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(h.clone()) {
+                            let _ = tx.send(ApiEvent::HardwareUpdated(hw));
+                        }
+                    }
+                }
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::CheckModelCompat(body) => {
+            match post_json_val(base, tok, "/api/resources/compatibility/check", &body, 15) {
+                Ok(v) => {
+                    if let Some(ev) = v.get("evaluation") {
+                        if let Ok(res) = serde_json::from_value::<InteractiveCompatResult>(ev.clone()) {
+                            let _ = tx.send(ApiEvent::CompatChecked(res));
+                        }
+                    }
+                }
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::ProcessAction { proc_id, action, confirmed } => {
+            let p = format!("/api/resources/processes/{}/action", urlencoding::encode(&proc_id));
+            match post_json_val(base, tok, &p, &json!({ "action": action, "confirmed": confirmed }), 15) {
+                Ok(v) => {
+                    let msg = v.get("result").and_then(|r| r.get("message")).and_then(|s| s.as_str()).unwrap_or("Action applied.").to_string();
+                    emit_ok(tx, msg);
+                    if let Some(h) = v.get("hardware") {
+                        if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(h.clone()) {
+                            let _ = tx.send(ApiEvent::HardwareUpdated(hw));
+                        }
+                    }
+                }
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::CleanTempStorage => {
+            match post_json_val(base, tok, "/api/resources/storage/clean-temp", &json!({}), 20) {
+                Ok(v) => {
+                    let mb = v.get("result").and_then(|r| r.get("freed_mb")).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    emit_ok(tx, format!("Cleaned temporary storage ({mb:.1} MB freed)."));
+                    if let Some(h) = v.get("hardware") {
+                        if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(h.clone()) {
+                            let _ = tx.send(ApiEvent::HardwareUpdated(hw));
+                        }
+                    }
+                }
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::RunDiagnostics => {
+            match post_json_val(base, tok, "/api/resources/diagnostics/run", &json!({}), 30) {
+                Ok(v) => {
+                    let passed = v.get("report").and_then(|r| r.get("passed")).and_then(|x| x.as_u64()).unwrap_or(0);
+                    let warns = v.get("report").and_then(|r| r.get("warnings")).and_then(|x| x.as_u64()).unwrap_or(0);
+                    emit_ok(tx, format!("Diagnostics finished: {passed} passed, {warns} warnings."));
+                    if let Some(h) = v.get("hardware") {
+                        if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(h.clone()) {
+                            let _ = tx.send(ApiEvent::HardwareUpdated(hw));
+                        }
+                    }
+                }
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::ExportDiagnostics { format, range } => {
+            let client = make_client(20);
+            let url = format!(
+                "{base}/api/resources/diagnostics/export?format={}&range={}",
+                urlencoding::encode(&format),
+                urlencoding::encode(&range)
+            );
+            match client.get(url).header("X-ClipForge-Token", tok).send() {
+                Ok(r) if r.status().is_success() => {
+                    if let Ok(txt) = r.text() {
+                        let fname = format!("clipforge_diagnostics.{format}");
+                        let _ = tx.send(ApiEvent::DiagnosticsExported { filename: fname, content: txt });
+                        emit_ok(tx, format!("Prepared sanitized {format} diagnostic report."));
+                    }
+                }
+                Ok(r) => emit_err(tx, api_error(r)),
+                Err(e) => emit_err(tx, e.to_string()),
+            }
+        }
+        ApiCommand::ClearResourceHistory => {
+            match post_json_val(base, tok, "/api/resources/history/clear", &json!({}), 15) {
+                Ok(v) => {
+                    emit_ok(tx, "Cleared historical telemetry and system event log.");
+                    if let Some(h) = v.get("hardware") {
+                        if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(h.clone()) {
+                            let _ = tx.send(ApiEvent::HardwareUpdated(hw));
+                        }
+                    }
+                }
+                Err(e) => emit_err(tx, e),
             }
         }
         ApiCommand::FreeHardwareMemory => {

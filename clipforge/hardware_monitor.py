@@ -1,4 +1,4 @@
-"""Live Hardware Monitoring, Model VRAM Compatibility, Memory Management, Performance Profiles & Benchmarks.
+"""Live Hardware Monitoring, Multi-Vendor Telemetry, Tiered History, Memory Management, Profiles & Benchmarks.
 
 Supports NVIDIA, AMD, Intel, Apple, and other hardware through platform-specific
 monitoring providers:
@@ -6,7 +6,7 @@ monitoring providers:
 - AMD: Linux DRM/sysfs (amdgpu + hwmon), ROCm (amd-smi / rocm-smi), Windows WDDM (+ LHM/OHM if present)
 - Intel: Linux DRM/sysfs (xe / i915 + hwmon), Intel xpu-smi, Windows WDDM (+ LHM/OHM if present)
 - Apple & Other: macOS IOKit (IOAccelerator) + system_profiler, generic Linux DRM/sysfs, Windows WDDM
-- CPU & RAM: Win32 Kernel API, Linux /proc & /sys/class/hwmon, macOS sysctl/vm_stat
+- CPU, RAM, Storage & Network: Win32 Kernel/IPHelper APIs, Linux /proc & /sys, macOS sysctl/vm_stat
 
 All unavailable measurements are returned honestly as None (JSON null) rather than
 substituting simulated data or misleading zero values.
@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -38,8 +38,26 @@ IS_LINUX = sys.platform.startswith("linux")
 IS_MACOS = sys.platform == "darwin"
 
 _MAX_HISTORY_POINTS = 60
+_MAX_1S_POINTS = 300       # 5 minutes @ 1s
+_MAX_10S_POINTS = 360      # 1 hour @ 10s
+_MAX_5M_POINTS = 288       # 24 hours @ 5m
 _MAX_BENCHMARK_RUNS = 20
 _MAX_JOB_BENCHMARKS = 40
+
+_HISTORY_SERIES_KEYS = (
+    "gpu_util",
+    "vram_pct",
+    "shared_gpu_mb",
+    "cpu_util",
+    "ram_pct",
+    "gpu_temp",
+    "cpu_temp",
+    "gpu_power",
+    "disk_read_mbps",
+    "disk_write_mbps",
+    "net_down_mbps",
+    "net_up_mbps",
+)
 
 # Accurate peak VRAM & system RAM estimates (GB) for built-in MODEL_SPECS models
 _MODEL_VRAM_ESTIMATES: dict[str, tuple[float, float]] = {
@@ -74,8 +92,8 @@ _MODEL_VRAM_ESTIMATES: dict[str, tuple[float, float]] = {
 PERFORMANCE_PROFILES: dict[str, dict[str, Any]] = {
     "auto": {
         "id": "auto",
-        "label": "Auto-Detected",
-        "description": "Uses ClipForge's smart VRAM defaults matched automatically to your GPU.",
+        "label": "Automatic",
+        "description": "Automatically selects appropriate VRAM and memory defaults matched to your detected GPU and workload.",
         "vram_mode": "auto",
         "reserve_vram_gb": None,
         "auto_free_after_job": False,
@@ -84,8 +102,8 @@ PERFORMANCE_PROFILES: dict[str, dict[str, Any]] = {
     },
     "max_performance": {
         "id": "max_performance",
-        "label": "Max Performance",
-        "description": "Keeps models resident in VRAM (--highvram) with minimal reserve for fastest back-to-back runs.",
+        "label": "Maximum Performance",
+        "description": "Keeps models resident in VRAM (--highvram) with minimal reserve for fastest back-to-back generation.",
         "vram_mode": "highvram",
         "reserve_vram_gb": 1.0,
         "auto_free_after_job": False,
@@ -95,7 +113,7 @@ PERFORMANCE_PROFILES: dict[str, dict[str, Any]] = {
     "balanced": {
         "id": "balanced",
         "label": "Balanced",
-        "description": "Standard VRAM allocation with automatic idle VRAM cleanup after 3 minutes.",
+        "description": "Balances generation speed and desktop responsiveness with automatic idle VRAM cleanup after 3 minutes.",
         "vram_mode": "normalvram",
         "reserve_vram_gb": 2.0,
         "auto_free_after_job": False,
@@ -114,7 +132,7 @@ PERFORMANCE_PROFILES: dict[str, dict[str, Any]] = {
     },
     "low_vram": {
         "id": "low_vram",
-        "label": "Low-VRAM Safe",
+        "label": "Low-Memory Mode",
         "description": "Optimized for 6–10 GB GPUs (--lowvram) with automatic model unloading after every job.",
         "vram_mode": "lowvram",
         "reserve_vram_gb": 1.5,
@@ -122,16 +140,38 @@ PERFORMANCE_PROFILES: dict[str, dict[str, Any]] = {
         "auto_free_vram_pct": 82.0,
         "auto_free_idle_sec": 30,
     },
+    "background": {
+        "id": "background",
+        "label": "Background Generation",
+        "description": "Reserves extra VRAM and system RAM so other creative apps stay snappy while generations run.",
+        "vram_mode": "normalvram",
+        "reserve_vram_gb": 3.5,
+        "auto_free_after_job": True,
+        "auto_free_vram_pct": 86.0,
+        "auto_free_idle_sec": 90,
+    },
     "custom": {
         "id": "custom",
         "label": "Custom",
-        "description": "User-tuned VRAM mode, reserve headroom, and automatic memory cleanup thresholds.",
+        "description": "Manual VRAM allocation, reserve budgets, scheduling limits, and automatic memory cleanup.",
         "vram_mode": "normalvram",
         "reserve_vram_gb": 2.0,
         "auto_free_after_job": False,
         "auto_free_vram_pct": 92.0,
         "auto_free_idle_sec": 180,
     },
+}
+
+_NVML_ARCH_NAMES: dict[int, str] = {
+    2: "Kepler",
+    3: "Maxwell",
+    4: "Pascal",
+    5: "Volta",
+    6: "Turing",
+    7: "Ampere",
+    9: "Ada Lovelace",
+    8: "Hopper",
+    10: "Blackwell",
 }
 
 
@@ -153,7 +193,6 @@ def _safe_float(val: Any) -> float | None:
     low = s.lower()
     if low in ("n/a", "[n/a]", "na", "none", "null", "unknown", "[not supported]", "not supported", "-"):
         return None
-    # Strip trailing units like "%", "C", "W", "MiB", "MB", "GB"
     m = re.match(r"^(-?\d+(?:\.\d+)?)", s)
     if not m:
         return None
@@ -225,29 +264,59 @@ def _is_discrete_gpu(vendor: str, name: str, vram_total_mb: float | None) -> boo
             return False
         return bool(vram_total_mb is not None and vram_total_mb >= 3072.0)
     if vendor == "Apple":
-        return False  # Unified memory SoC
+        return False
     return bool(vram_total_mb is not None and vram_total_mb >= 3072.0)
 
 
 def _empty_gpu_sample(name: str = "No supported GPU detected", provider: str = "None") -> dict[str, Any]:
     return {
+        "index": 0,
         "available": False,
         "vendor": "",
         "name": name,
         "driver_version": "",
+        "architecture": "",
         "provider": provider,
         "is_discrete": False,
         "unified_memory": False,
         "util_pct": None,
+        "mem_ctrl_util_pct": None,
+        "encoder_util_pct": None,
+        "decoder_util_pct": None,
         "vram_used_mb": None,
         "vram_total_mb": None,
         "vram_pct": None,
+        "shared_vram_used_mb": None,
+        "core_clock_mhz": None,
+        "mem_clock_mhz": None,
         "temp_c": None,
+        "hotspot_temp_c": None,
+        "mem_temp_c": None,
         "power_w": None,
         "power_limit_w": None,
         "fan_pct": None,
+        "fan_rpm": None,
+        "thermal_throttling": None,
+        "power_throttling": None,
+        "throttle_reasons": [],
+        "pcie_gen": None,
+        "pcie_width": None,
+        "pcie_info": "",
+        "supported_backends": [],
         "unavailable_notes": {},
     }
+
+
+def _default_backends_for_vendor(vendor: str) -> list[str]:
+    if vendor == "NVIDIA":
+        return ["CUDA", "DirectML" if IS_WINDOWS else "Vulkan", "ONNX Runtime"]
+    if vendor == "AMD":
+        return ["ROCm / HIP", "Vulkan"] if IS_LINUX else ["DirectML", "Vulkan", "ROCm (if installed)"]
+    if vendor == "Intel":
+        return ["Intel oneAPI / XPU", "OpenVINO", "Vulkan"] if IS_LINUX else ["DirectML", "OpenVINO", "Vulkan"]
+    if vendor == "Apple":
+        return ["Metal", "Apple MPS"]
+    return ["Vulkan", "CPU Fallback"] if vendor else []
 
 
 def _finalize_gpu_sample(sample: dict[str, Any]) -> dict[str, Any]:
@@ -264,11 +333,20 @@ def _finalize_gpu_sample(sample: dict[str, Any]) -> dict[str, Any]:
     else:
         out["vram_pct"] = None
 
-    util = _safe_float(out.get("util_pct"))
-    out["util_pct"] = round(max(0.0, min(100.0, util)), 1) if util is not None else None
+    shared = _safe_float(out.get("shared_vram_used_mb"))
+    out["shared_vram_used_mb"] = round(shared, 1) if (shared is not None and shared >= 0.0) else None
 
-    temp = _safe_float(out.get("temp_c"))
-    out["temp_c"] = round(temp, 1) if (temp is not None and -20.0 < temp < 140.0) else None
+    for key in ("util_pct", "mem_ctrl_util_pct", "encoder_util_pct", "decoder_util_pct", "fan_pct"):
+        v = _safe_float(out.get(key))
+        out[key] = round(max(0.0, min(100.0, v)), 1) if v is not None else None
+
+    for key in ("core_clock_mhz", "mem_clock_mhz", "fan_rpm"):
+        v = _safe_float(out.get(key))
+        out[key] = int(round(v)) if (v is not None and v >= 0.0) else None
+
+    for key in ("temp_c", "hotspot_temp_c", "mem_temp_c"):
+        v = _safe_float(out.get(key))
+        out[key] = round(v, 1) if (v is not None and -20.0 < v < 140.0) else None
 
     power = _safe_float(out.get("power_w"))
     out["power_w"] = round(power, 1) if (power is not None and power >= 0.0) else None
@@ -276,19 +354,30 @@ def _finalize_gpu_sample(sample: dict[str, Any]) -> dict[str, Any]:
     plim = _safe_float(out.get("power_limit_w"))
     out["power_limit_w"] = round(plim, 1) if (plim is not None and plim > 0.0) else None
 
-    fan = _safe_float(out.get("fan_pct"))
-    out["fan_pct"] = round(max(0.0, min(100.0, fan)), 1) if fan is not None else None
-
     vendor = out.get("vendor") or _normalize_vendor(str(out.get("name") or ""))
     out["vendor"] = vendor
     if "is_discrete" not in sample:
         out["is_discrete"] = _is_discrete_gpu(vendor, str(out.get("name") or ""), out["vram_total_mb"])
+    if not out.get("supported_backends") and out.get("available"):
+        out["supported_backends"] = _default_backends_for_vendor(vendor)
+    if not out.get("pcie_info") and out.get("pcie_gen") and out.get("pcie_width"):
+        out["pcie_info"] = f"PCIe Gen {out['pcie_gen']} x{out['pcie_width']}"
 
     notes = dict(out.get("unavailable_notes") or {})
     prov = str(out.get("provider") or "None")
     if out.get("available"):
         default_reason = f"Not exposed by {prov}" if prov and prov != "None" else "Sensor unavailable"
-        for field_key in ("util_pct", "vram_used_mb", "vram_total_mb", "temp_c", "power_w", "fan_pct"):
+        for field_key in (
+            "util_pct",
+            "vram_used_mb",
+            "vram_total_mb",
+            "temp_c",
+            "power_w",
+            "fan_pct",
+            "core_clock_mhz",
+            "mem_clock_mhz",
+            "shared_vram_used_mb",
+        ):
             if out.get(field_key) is None and field_key not in notes:
                 notes[field_key] = default_reason
     else:
@@ -298,17 +387,18 @@ def _finalize_gpu_sample(sample: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _pick_primary_gpu(gpus: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Select the primary compute GPU, prioritizing real discrete GPUs with larger known VRAM."""
+def _pick_primary_gpu(gpus: list[dict[str, Any]], preferred_index: int | None = None) -> dict[str, Any] | None:
+    """Select the primary compute GPU, honoring preferred index if valid or ranking discrete GPUs first."""
     valid = [g for g in gpus if g and g.get("available")]
     if not valid:
         return None
+    if preferred_index is not None and 0 <= preferred_index < len(valid):
+        return valid[preferred_index]
 
     def _score(g: dict[str, Any]) -> tuple[int, int, int, float, int]:
         name = str(g.get("name") or "")
         is_real = 0 if _is_virtual_or_basic_gpu(name) else 1
         is_disc = 1 if g.get("is_discrete") else 0
-        # Prefer richer native providers over generic fallbacks for the same card
         rich_metrics = sum(
             1 for k in ("util_pct", "vram_used_mb", "vram_total_mb", "temp_c", "power_w") if g.get(k) is not None
         )
@@ -320,7 +410,7 @@ def _pick_primary_gpu(gpus: list[dict[str, Any]]) -> dict[str, Any] | None:
 
 
 # ---------------------------------------------------------------------------
-# Provider 1: NVIDIA (Direct NVML Ctypes + nvidia-smi Fallback)
+# Provider 1: NVIDIA (Direct NVML Ctypes + Extended Clocks/PCIe/Throttle/Procs)
 # ---------------------------------------------------------------------------
 class _NvmlUtil(ctypes.Structure):
     _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
@@ -330,12 +420,25 @@ class _NvmlMemory(ctypes.Structure):
     _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
 
 
+class _NvmlProcessInfoV1(ctypes.Structure):
+    _fields_ = [("pid", ctypes.c_uint), ("usedGpuMemory", ctypes.c_ulonglong)]
+
+
+class _NvmlProcessInfoV2(ctypes.Structure):
+    _fields_ = [
+        ("pid", ctypes.c_uint),
+        ("usedGpuMemory", ctypes.c_ulonglong),
+        ("gpuInstanceId", ctypes.c_uint),
+        ("computeInstanceId", ctypes.c_uint),
+    ]
+
+
 class _NvidiaProvider:
-    """Zero-subprocess NVML ctypes provider with honest nvidia-smi fallback."""
+    """Zero-subprocess NVML ctypes provider with extended telemetry and honest nvidia-smi fallback."""
 
     def __init__(self) -> None:
         self._lib: Any = None
-        self._handles: list[tuple[Any, str]] = []
+        self._handles: list[tuple[Any, str, str]] = []  # (handle, name, arch)
         self._driver = ""
         self._ready = False
         self._smi_path: str | None = shutil.which("nvidia-smi")
@@ -365,7 +468,7 @@ class _NvidiaProvider:
                 else:
                     dev_count = 1
 
-                handles: list[tuple[Any, str]] = []
+                handles: list[tuple[Any, str, str]] = []
                 for idx in range(dev_count):
                     h = ctypes.c_void_p()
                     if get_h(ctypes.c_uint(idx), ctypes.byref(h)) == 0:
@@ -373,7 +476,12 @@ class _NvidiaProvider:
                         buf = ctypes.create_string_buffer(128)
                         if hasattr(lib, "nvmlDeviceGetName") and lib.nvmlDeviceGetName(h, buf, ctypes.c_uint(128)) == 0:
                             nm = buf.value.decode("utf-8", errors="replace").strip() or nm
-                        handles.append((h, nm))
+                        arch = ""
+                        if hasattr(lib, "nvmlDeviceGetArchitecture"):
+                            a_val = ctypes.c_uint()
+                            if lib.nvmlDeviceGetArchitecture(h, ctypes.byref(a_val)) == 0:
+                                arch = _NVML_ARCH_NAMES.get(int(a_val.value), "")
+                        handles.append((h, nm, arch))
                 if not handles:
                     continue
 
@@ -390,11 +498,45 @@ class _NvidiaProvider:
             except Exception:
                 continue
 
+    def get_process_vram_mb(self) -> dict[int, float]:
+        """Return `{pid: vram_used_mb}` across NVIDIA GPUs via NVML (empty if unsupported)."""
+        out: dict[int, float] = {}
+        if not (self._ready and self._lib is not None and self._handles):
+            return out
+        lib = self._lib
+        for h, _nm, _arch in self._handles:
+            for fn_name, struct_cls in (
+                ("nvmlDeviceGetComputeRunningProcesses_v3", _NvmlProcessInfoV2),
+                ("nvmlDeviceGetComputeRunningProcesses_v2", _NvmlProcessInfoV2),
+                ("nvmlDeviceGetComputeRunningProcesses", _NvmlProcessInfoV1),
+                ("nvmlDeviceGetGraphicsRunningProcesses_v3", _NvmlProcessInfoV2),
+                ("nvmlDeviceGetGraphicsRunningProcesses", _NvmlProcessInfoV1),
+            ):
+                fn = getattr(lib, fn_name, None)
+                if not fn:
+                    continue
+                try:
+                    cnt = ctypes.c_uint(64)
+                    arr = (struct_cls * 64)()
+                    rc = fn(h, ctypes.byref(cnt), arr)
+                    if rc == 0:
+                        for i in range(min(int(cnt.value), 64)):
+                            pid = int(arr[i].pid)
+                            used = int(arr[i].usedGpuMemory)
+                            # NVML_VALUE_NOT_AVAILABLE is 0xFFFFFFFFFFFFFFFF
+                            if pid > 0 and 0 < used < (1 << 50):
+                                mb = round(used / (1024.0 * 1024.0), 1)
+                                out[pid] = max(out.get(pid, 0.0), mb)
+                        break
+                except Exception:
+                    continue
+        return out
+
     @staticmethod
     def parse_nvidia_smi_csv(stdout: str) -> list[dict[str, Any]]:
         """Parse `nvidia-smi --query-gpu=... --format=csv,noheader,nounits` output honestly."""
         gpus: list[dict[str, Any]] = []
-        for line in (stdout or "").splitlines():
+        for idx, line in enumerate((stdout or "").splitlines()):
             line = line.strip()
             if not line:
                 continue
@@ -405,9 +547,12 @@ class _NvidiaProvider:
             driver = parts[8] if len(parts) > 8 else (parts[7] if len(parts) > 7 else "")
             if driver.lower() in ("n/a", "[n/a]", "[not supported]"):
                 driver = ""
+            core_clk = _safe_float(parts[9]) if len(parts) > 9 else None
+            mem_clk = _safe_float(parts[10]) if len(parts) > 10 else None
             gpus.append(
                 _finalize_gpu_sample(
                     {
+                        "index": idx,
                         "available": True,
                         "vendor": "NVIDIA",
                         "name": parts[0],
@@ -420,6 +565,8 @@ class _NvidiaProvider:
                         "power_w": _safe_float(parts[5]),
                         "power_limit_w": _safe_float(parts[6]),
                         "fan_pct": fan_pct,
+                        "core_clock_mhz": core_clk,
+                        "mem_clock_mhz": mem_clk,
                     }
                 )
             )
@@ -429,15 +576,29 @@ class _NvidiaProvider:
         if self._ready and self._lib is not None and self._handles:
             out: list[dict[str, Any]] = []
             lib = self._lib
-            for h, name in self._handles:
+            for idx, (h, name, arch) in enumerate(self._handles):
                 try:
                     util_pct: float | None = None
+                    mem_ctrl_pct: float | None = None
                     util = _NvmlUtil()
                     if (
                         hasattr(lib, "nvmlDeviceGetUtilizationRates")
                         and lib.nvmlDeviceGetUtilizationRates(h, ctypes.byref(util)) == 0
                     ):
                         util_pct = float(util.gpu)
+                        mem_ctrl_pct = float(util.memory)
+
+                    enc_pct: float | None = None
+                    if hasattr(lib, "nvmlDeviceGetEncoderUtilization"):
+                        eu, es = ctypes.c_uint(), ctypes.c_uint()
+                        if lib.nvmlDeviceGetEncoderUtilization(h, ctypes.byref(eu), ctypes.byref(es)) == 0:
+                            enc_pct = float(eu.value)
+
+                    dec_pct: float | None = None
+                    if hasattr(lib, "nvmlDeviceGetDecoderUtilization"):
+                        du, ds = ctypes.c_uint(), ctypes.c_uint()
+                        if lib.nvmlDeviceGetDecoderUtilization(h, ctypes.byref(du), ctypes.byref(ds)) == 0:
+                            dec_pct = float(du.value)
 
                     vram_used_mb: float | None = None
                     vram_total_mb: float | None = None
@@ -448,6 +609,16 @@ class _NvidiaProvider:
                     ):
                         vram_used_mb = mem.used / (1024.0 * 1024.0)
                         vram_total_mb = mem.total / (1024.0 * 1024.0)
+
+                    core_clk: float | None = None
+                    mem_clk: float | None = None
+                    if hasattr(lib, "nvmlDeviceGetClockInfo"):
+                        c_val = ctypes.c_uint()
+                        if lib.nvmlDeviceGetClockInfo(h, ctypes.c_uint(0), ctypes.byref(c_val)) == 0:
+                            core_clk = float(c_val.value)
+                        m_val = ctypes.c_uint()
+                        if lib.nvmlDeviceGetClockInfo(h, ctypes.c_uint(2), ctypes.byref(m_val)) == 0:
+                            mem_clk = float(m_val.value)
 
                     temp_c: float | None = None
                     t_val = ctypes.c_uint()
@@ -481,21 +652,61 @@ class _NvidiaProvider:
                     ):
                         fan_pct = float(f_val.value)
 
+                    pcie_gen: int | None = None
+                    pcie_width: int | None = None
+                    if hasattr(lib, "nvmlDeviceGetCurrPcieLinkGeneration"):
+                        pg = ctypes.c_uint()
+                        if lib.nvmlDeviceGetCurrPcieLinkGeneration(h, ctypes.byref(pg)) == 0 and pg.value > 0:
+                            pcie_gen = int(pg.value)
+                    if hasattr(lib, "nvmlDeviceGetCurrPcieLinkWidth"):
+                        pw = ctypes.c_uint()
+                        if lib.nvmlDeviceGetCurrPcieLinkWidth(h, ctypes.byref(pw)) == 0 and pw.value > 0:
+                            pcie_width = int(pw.value)
+
+                    thermal_throt: bool | None = None
+                    power_throt: bool | None = None
+                    throttle_reasons: list[str] = []
+                    if hasattr(lib, "nvmlDeviceGetCurrentClocksThrottleReasons"):
+                        tr = ctypes.c_ulonglong()
+                        if lib.nvmlDeviceGetCurrentClocksThrottleReasons(h, ctypes.byref(tr)) == 0:
+                            mask = int(tr.value)
+                            # NVML throttle bitmasks: 0x20 SW thermal, 0x40 HW thermal, 0x04 SW power cap, 0x08 HW slowdown
+                            thermal_throt = bool(mask & (0x20 | 0x40))
+                            power_throt = bool(mask & 0x04)
+                            if mask & 0x40:
+                                throttle_reasons.append("HW Thermal Slowdown")
+                            if mask & 0x20:
+                                throttle_reasons.append("SW Thermal Slowdown")
+                            if mask & 0x04:
+                                throttle_reasons.append("Power Cap")
+
                     out.append(
                         _finalize_gpu_sample(
                             {
+                                "index": idx,
                                 "available": True,
                                 "vendor": "NVIDIA",
                                 "name": name,
                                 "driver_version": self._driver,
+                                "architecture": arch,
                                 "provider": "NVML",
                                 "util_pct": util_pct,
+                                "mem_ctrl_util_pct": mem_ctrl_pct,
+                                "encoder_util_pct": enc_pct,
+                                "decoder_util_pct": dec_pct,
                                 "vram_used_mb": vram_used_mb,
                                 "vram_total_mb": vram_total_mb,
+                                "core_clock_mhz": core_clk,
+                                "mem_clock_mhz": mem_clk,
                                 "temp_c": temp_c,
                                 "power_w": power_w,
                                 "power_limit_w": power_lim_w,
                                 "fan_pct": fan_pct,
+                                "pcie_gen": pcie_gen,
+                                "pcie_width": pcie_width,
+                                "thermal_throttling": thermal_throt,
+                                "power_throttling": power_throt,
+                                "throttle_reasons": throttle_reasons,
                             }
                         )
                     )
@@ -509,7 +720,7 @@ class _NvidiaProvider:
                 res = subprocess.run(
                     [
                         self._smi_path,
-                        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed,driver_version",
+                        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed,driver_version,clocks.current.graphics,clocks.current.memory",
                         "--format=csv,noheader,nounits",
                     ],
                     capture_output=True,
@@ -552,7 +763,6 @@ class _LinuxDrmSysfsProvider:
                     check=False,
                 )
                 if res.returncode == 0 and res.stdout.strip():
-                    # Format: slot "Class" "Vendor" "Device" ...
                     quoted = re.findall(r'"([^"]+)"', res.stdout.strip().splitlines()[0])
                     if len(quoted) >= 3:
                         vendor_s, dev_s = quoted[1].strip(), quoted[2].strip()
@@ -579,6 +789,15 @@ class _LinuxDrmSysfsProvider:
         except ValueError:
             return None
 
+    @staticmethod
+    def _parse_active_dpm_mhz(text: str) -> float | None:
+        for line in text.splitlines():
+            if "*" in line:
+                m = re.search(r"(\d+)\s*Mhz", line, re.IGNORECASE)
+                if m:
+                    return float(m.group(1))
+        return None
+
     def sample_all(self, *, skip_vendors: set[str] | None = None) -> list[dict[str, Any]]:
         if not self._drm_root.exists():
             return []
@@ -586,7 +805,6 @@ class _LinuxDrmSysfsProvider:
         skip = skip_vendors or set()
         gpus: list[dict[str, Any]] = []
         for card_dir in sorted(self._drm_root.glob("card*")):
-            # Only top-level card0, card1, ... (ignore card0-DP-1 connectors)
             if not re.fullmatch(r"card\d+", card_dir.name):
                 continue
             dev_dir = card_dir / "device"
@@ -624,11 +842,9 @@ class _LinuxDrmSysfsProvider:
                 else:
                     product_name = f"{driver or card_dir.name} GPU"
 
-            # GPU utilization (amdgpu exposes gpu_busy_percent)
             util_val = self._read_int(dev_dir / "gpu_busy_percent")
             util_pct: float | None = float(util_val) if util_val is not None else None
 
-            # VRAM used / total (amdgpu & Intel xe/i915 discrete)
             vram_used_b = self._read_int(dev_dir / "mem_info_vram_used")
             vram_total_b = self._read_int(dev_dir / "mem_info_vram_total")
             if vram_total_b is None:
@@ -636,23 +852,37 @@ class _LinuxDrmSysfsProvider:
             vram_used_mb = (vram_used_b / (1024.0 * 1024.0)) if vram_used_b is not None else None
             vram_total_mb = (vram_total_b / (1024.0 * 1024.0)) if vram_total_b is not None else None
 
-            # Hwmon sensors: temperature, power, fan
+            core_clk = self._parse_active_dpm_mhz(self._read_text(dev_dir / "pp_dpm_sclk"))
+            mem_clk = self._parse_active_dpm_mhz(self._read_text(dev_dir / "pp_dpm_mclk"))
+            link_spd = self._read_text(dev_dir / "current_link_speed")
+            link_w = self._read_text(dev_dir / "current_link_width")
+            pcie_info = f"{link_spd} x{link_w}".strip() if (link_spd and link_w) else ""
+
             temp_c: float | None = None
+            hotspot_c: float | None = None
+            mem_temp_c: float | None = None
             power_w: float | None = None
             power_limit_w: float | None = None
             fan_pct: float | None = None
+            fan_rpm: float | None = None
 
             hwmon_root = dev_dir / "hwmon"
             if hwmon_root.exists():
                 for hdir in sorted(hwmon_root.glob("hwmon*")):
                     if temp_c is None:
-                        for tname in ("temp1_input", "temp2_input", "temp3_input"):
-                            t_raw = self._read_int(hdir / tname)
-                            if t_raw is not None:
-                                tc = t_raw / 1000.0
-                                if -20.0 < tc < 140.0:
-                                    temp_c = tc
-                                    break
+                        t_raw = self._read_int(hdir / "temp1_input")
+                        if t_raw is not None and -20000 < t_raw < 140000:
+                            temp_c = t_raw / 1000.0
+                    if hotspot_c is None:
+                        t2 = self._read_int(hdir / "temp2_input")
+                        if t2 is not None and -20000 < t2 < 140000:
+                            hotspot_c = t2 / 1000.0
+                            if temp_c is None:
+                                temp_c = hotspot_c
+                    if mem_temp_c is None:
+                        t3 = self._read_int(hdir / "temp3_input")
+                        if t3 is not None and -20000 < t3 < 140000:
+                            mem_temp_c = t3 / 1000.0
                     if power_w is None:
                         for pname in ("power1_average", "power1_input"):
                             p_raw = self._read_int(hdir / pname)
@@ -668,11 +898,16 @@ class _LinuxDrmSysfsProvider:
                         pwm_max = self._read_int(hdir / "pwm1_max") or 255
                         if pwm is not None and pwm_max > 0:
                             fan_pct = (pwm / pwm_max) * 100.0
+                    if fan_rpm is None:
+                        rpm = self._read_int(hdir / "fan1_input")
+                        if rpm is not None and rpm >= 0:
+                            fan_rpm = float(rpm)
 
             prov_name = f"Linux DRM/sysfs ({driver})" if driver else "Linux DRM/sysfs"
             gpus.append(
                 _finalize_gpu_sample(
                     {
+                        "index": len(gpus),
                         "available": True,
                         "vendor": vendor or "Other",
                         "name": product_name,
@@ -681,10 +916,16 @@ class _LinuxDrmSysfsProvider:
                         "util_pct": util_pct,
                         "vram_used_mb": vram_used_mb,
                         "vram_total_mb": vram_total_mb,
+                        "core_clock_mhz": core_clk,
+                        "mem_clock_mhz": mem_clk,
                         "temp_c": temp_c,
+                        "hotspot_temp_c": hotspot_c,
+                        "mem_temp_c": mem_temp_c,
                         "power_w": power_w,
                         "power_limit_w": power_limit_w,
                         "fan_pct": fan_pct,
+                        "fan_rpm": fan_rpm,
+                        "pcie_info": pcie_info,
                     }
                 )
             )
@@ -703,7 +944,6 @@ class _AmdRocmSmiProvider:
 
     @staticmethod
     def parse_rocm_smi_json(raw_json: str) -> list[dict[str, Any]]:
-        """Parse `rocm-smi --showuse --showmeminfo vram --showtemp --showpower --showfan --showproductname --json`."""
         try:
             data = json.loads(raw_json)
         except Exception:
@@ -729,7 +969,8 @@ class _AmdRocmSmiProvider:
             v_tot_b = _safe_float(_find(("vram total memory (b)", "vram_total")))
             v_used_mb = (v_used_b / (1024.0 * 1024.0)) if v_used_b is not None else None
             v_tot_mb = (v_tot_b / (1024.0 * 1024.0)) if v_tot_b is not None else None
-            temp = _safe_float(_find(("temperature (sensor edge)", "temperature (sensor junction)", "temperature")))
+            temp = _safe_float(_find(("temperature (sensor edge)", "temperature")))
+            hotspot = _safe_float(_find(("temperature (sensor junction)",)))
             power = _safe_float(_find(("average graphics package power", "current socket graphics package power", "power (w)")))
             plim = _safe_float(_find(("max graphics package power", "power cap")))
             fan = _safe_float(_find(("fan speed (%)", "fan")))
@@ -737,6 +978,7 @@ class _AmdRocmSmiProvider:
             gpus.append(
                 _finalize_gpu_sample(
                     {
+                        "index": len(gpus),
                         "available": True,
                         "vendor": "AMD",
                         "name": name,
@@ -746,6 +988,7 @@ class _AmdRocmSmiProvider:
                         "vram_used_mb": v_used_mb,
                         "vram_total_mb": v_tot_mb,
                         "temp_c": temp,
+                        "hotspot_temp_c": hotspot,
                         "power_w": power,
                         "power_limit_w": plim,
                         "fan_pct": fan,
@@ -756,7 +999,6 @@ class _AmdRocmSmiProvider:
 
     @staticmethod
     def parse_amd_smi_json(raw_json: str) -> list[dict[str, Any]]:
-        """Parse `amd-smi metric --json` output."""
         try:
             data = json.loads(raw_json)
         except Exception:
@@ -781,29 +1023,23 @@ class _AmdRocmSmiProvider:
                 return _safe_float(obj)
 
             name = str(entry.get("market_name") or entry.get("name") or "AMD Radeon GPU").strip()
-            util = _val(usage.get("gfx_activity"))
-            v_used = _val(mem.get("used_vram"))
-            v_tot = _val(mem.get("total_vram"))
-            temp = _val(temp_d.get("edge")) or _val(temp_d.get("hotspot")) or _val(temp_d.get("junction"))
-            power = _val(pow_d.get("socket_power")) or _val(pow_d.get("average_socket_power"))
-            plim = _val(pow_d.get("power_limit"))
-            fan = _val(fan_d.get("usage"))
-
             gpus.append(
                 _finalize_gpu_sample(
                     {
+                        "index": len(gpus),
                         "available": True,
                         "vendor": "AMD",
                         "name": name,
                         "driver_version": "ROCm",
                         "provider": "ROCm (amd-smi)",
-                        "util_pct": util,
-                        "vram_used_mb": v_used,
-                        "vram_total_mb": v_tot,
-                        "temp_c": temp,
-                        "power_w": power,
-                        "power_limit_w": plim,
-                        "fan_pct": fan,
+                        "util_pct": _val(usage.get("gfx_activity")),
+                        "vram_used_mb": _val(mem.get("used_vram")),
+                        "vram_total_mb": _val(mem.get("total_vram")),
+                        "temp_c": _val(temp_d.get("edge")) or _val(temp_d.get("hotspot")),
+                        "hotspot_temp_c": _val(temp_d.get("hotspot")) or _val(temp_d.get("junction")),
+                        "power_w": _val(pow_d.get("socket_power")) or _val(pow_d.get("average_socket_power")),
+                        "power_limit_w": _val(pow_d.get("power_limit")),
+                        "fan_pct": _val(fan_d.get("usage")),
                     }
                 )
             )
@@ -879,14 +1115,13 @@ class _IntelXpuSmiProvider:
         for d in devs:
             if not isinstance(d, dict):
                 continue
+            mem_b = _safe_float(d.get("memory_physical_size_byte"))
             out.append(
                 {
                     "device_id": d.get("device_id", 0),
                     "name": str(d.get("device_name") or "Intel GPU").strip(),
                     "driver_version": str(d.get("driver_version") or "").strip(),
-                    "vram_total_mb": _safe_float(d.get("memory_physical_size_byte")) / (1024.0 * 1024.0)
-                    if _safe_float(d.get("memory_physical_size_byte"))
-                    else None,
+                    "vram_total_mb": (mem_b / (1024.0 * 1024.0)) if mem_b else None,
                 }
             )
         return out
@@ -920,10 +1155,9 @@ class _IntelXpuSmiProvider:
                 "util_pct": by_type.get("XPUM_STATS_GPU_UTILIZATION"),
                 "vram_used_mb": by_type.get("XPUM_STATS_MEMORY_USED"),
                 "vram_total_mb": dev_meta.get("vram_total_mb"),
+                "core_clock_mhz": by_type.get("XPUM_STATS_GPU_FREQUENCY"),
                 "temp_c": by_type.get("XPUM_STATS_GPU_CORE_TEMPERATURE"),
                 "power_w": by_type.get("XPUM_STATS_POWER"),
-                "power_limit_w": None,
-                "fan_pct": None,
             }
         )
 
@@ -947,7 +1181,7 @@ class _IntelXpuSmiProvider:
             return []
 
         gpus: list[dict[str, Any]] = []
-        for dm in self._devices_cache:
+        for idx, dm in enumerate(self._devices_cache):
             try:
                 res = subprocess.run(
                     [self._xpu_smi, "stats", "-d", str(dm["device_id"]), "-j"],
@@ -960,6 +1194,7 @@ class _IntelXpuSmiProvider:
                 if res.returncode == 0 and res.stdout.strip():
                     parsed = self.parse_xpu_smi_stats(res.stdout, dm)
                     if parsed:
+                        parsed["index"] = idx
                         gpus.append(parsed)
                         continue
             except Exception:
@@ -967,6 +1202,7 @@ class _IntelXpuSmiProvider:
             gpus.append(
                 _finalize_gpu_sample(
                     {
+                        "index": idx,
                         "available": True,
                         "vendor": "Intel",
                         "name": dm.get("name") or "Intel GPU",
@@ -983,13 +1219,7 @@ class _IntelXpuSmiProvider:
 # Provider 5: Windows WDDM + Registry 64-bit VRAM + Optional LHM/OHM WMI
 # ---------------------------------------------------------------------------
 class _WindowsWddmProvider:
-    """Platform-native Windows WDDM telemetry for AMD, Intel, NVIDIA fallback, and Other GPUs.
-
-    Reads real Win32_VideoController adapters + 64-bit registry qwMemorySize (>4GB VRAM),
-    live WDDM GPU Engine utilization & Dedicated VRAM usage, and enriches with
-    LibreHardwareMonitor/OpenHardwareMonitor WMI sensors ONLY when actually running.
-    Never fabricates unavailable temperature, power, or fan metrics.
-    """
+    """Platform-native Windows WDDM telemetry for AMD, Intel, NVIDIA fallback, and Other GPUs."""
 
     def __init__(self) -> None:
         self._last_poll_ts: float = 0.0
@@ -997,7 +1227,6 @@ class _WindowsWddmProvider:
 
     @staticmethod
     def parse_windows_wddm_payload(data: Any) -> list[dict[str, Any]]:
-        """Parse JSON output produced by the Windows WDDM/CIM telemetry script."""
         if isinstance(data, str):
             try:
                 data = json.loads(data)
@@ -1014,19 +1243,27 @@ class _WindowsWddmProvider:
 
         wddm_util = _safe_float(data.get("wddm_util_pct"))
         wddm_vram_mb = _safe_float(data.get("wddm_vram_used_mb"))
+        wddm_shared_mb = _safe_float(data.get("wddm_shared_vram_mb"))
         lhm_gpus = data.get("lhm_gpus") or []
         if isinstance(lhm_gpus, dict):
             lhm_gpus = [lhm_gpus]
 
-        # Build adapter list first to know if there's only 1 physical GPU (safe to attribute aggregate WDDM counters)
         real_adapters = [
-            a for a in adapters if isinstance(a, dict) and str(a.get("name") or "").strip() and not _is_virtual_or_basic_gpu(str(a.get("name") or ""))
+            a
+            for a in adapters
+            if isinstance(a, dict)
+            and str(a.get("name") or "").strip()
+            and not _is_virtual_or_basic_gpu(str(a.get("name") or ""))
         ]
-        target_adapters = real_adapters if real_adapters else [a for a in adapters if isinstance(a, dict) and str(a.get("name") or "").strip()]
+        target_adapters = (
+            real_adapters
+            if real_adapters
+            else [a for a in adapters if isinstance(a, dict) and str(a.get("name") or "").strip()]
+        )
         single_gpu = len(target_adapters) == 1
 
         gpus: list[dict[str, Any]] = []
-        for a in target_adapters:
+        for idx, a in enumerate(target_adapters):
             name = str(a.get("name") or "").strip()
             pnp = str(a.get("pnp_id") or "")
             pci_vid = ""
@@ -1039,7 +1276,6 @@ class _WindowsWddmProvider:
             vram_bytes = _safe_float(a.get("vram_bytes"))
             vram_total_mb = (vram_bytes / (1024.0 * 1024.0)) if (vram_bytes is not None and vram_bytes > 0) else None
 
-            # Match optional LibreHardwareMonitor / OpenHardwareMonitor entry for this GPU
             lhm_match: dict[str, Any] | None = None
             name_low = name.lower()
             for lg in lhm_gpus:
@@ -1054,7 +1290,11 @@ class _WindowsWddmProvider:
 
             util_pct: float | None = None
             vram_used_mb: float | None = None
+            shared_mb: float | None = None
+            core_clk: float | None = None
+            mem_clk: float | None = None
             temp_c: float | None = None
+            hotspot_c: float | None = None
             power_w: float | None = None
             fan_pct: float | None = None
             provider = "Windows WDDM"
@@ -1066,20 +1306,25 @@ class _WindowsWddmProvider:
                 if lhm_tot and (vram_total_mb is None or lhm_tot > vram_total_mb):
                     vram_total_mb = lhm_tot
                 temp_c = _safe_float(lhm_match.get("temp_c"))
+                hotspot_c = _safe_float(lhm_match.get("hotspot_temp_c"))
                 power_w = _safe_float(lhm_match.get("power_w"))
                 fan_pct = _safe_float(lhm_match.get("fan_pct"))
+                core_clk = _safe_float(lhm_match.get("core_clock_mhz"))
+                mem_clk = _safe_float(lhm_match.get("mem_clock_mhz"))
                 provider = f"Windows WDDM + {lhm_match.get('source') or 'LHM'}"
 
-            # Use WDDM performance counters when LHM didn't provide them
             is_disc = _is_discrete_gpu(vendor, name, vram_total_mb)
             if util_pct is None and wddm_util is not None and (single_gpu or is_disc):
                 util_pct = wddm_util
             if vram_used_mb is None and wddm_vram_mb is not None and (single_gpu or is_disc):
                 vram_used_mb = wddm_vram_mb
+            if wddm_shared_mb is not None and (single_gpu or is_disc):
+                shared_mb = wddm_shared_mb
 
             gpus.append(
                 _finalize_gpu_sample(
                     {
+                        "index": idx,
                         "available": True,
                         "vendor": vendor or "Other",
                         "name": name,
@@ -1089,9 +1334,12 @@ class _WindowsWddmProvider:
                         "util_pct": util_pct,
                         "vram_used_mb": vram_used_mb,
                         "vram_total_mb": vram_total_mb,
+                        "shared_vram_used_mb": shared_mb,
+                        "core_clock_mhz": core_clk,
+                        "mem_clock_mhz": mem_clk,
                         "temp_c": temp_c,
+                        "hotspot_temp_c": hotspot_c,
                         "power_w": power_w,
-                        "power_limit_w": None,
                         "fan_pct": fan_pct,
                     }
                 )
@@ -1146,12 +1394,13 @@ if ($engs) {
   }
 }
 $wddmVram = $null
+$wddmShared = $null
 $amem = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory
 if ($amem) {
   $mxDed = ($amem | Measure-Object -Property DedicatedUsage -Maximum).Maximum
-  if ($mxDed -ne $null -and [double]$mxDed -ge 0) {
-    $wddmVram = [math]::Round(([double]$mxDed) / 1048576.0, 1)
-  }
+  if ($mxDed -ne $null -and [double]$mxDed -ge 0) { $wddmVram = [math]::Round(([double]$mxDed) / 1048576.0, 1) }
+  $mxSh = ($amem | Measure-Object -Property SharedUsage -Maximum).Maximum
+  if ($mxSh -ne $null -and [double]$mxSh -ge 0) { $wddmShared = [math]::Round(([double]$mxSh) / 1048576.0, 1) }
 }
 $lhmGpus = @()
 foreach ($ns in @('root/LibreHardwareMonitor','root/OpenHardwareMonitor')) {
@@ -1163,9 +1412,12 @@ foreach ($ns in @('root/LibreHardwareMonitor','root/OpenHardwareMonitor')) {
       $u = ($mine | Where-Object { $_.SensorType -eq 'Load' -and $_.Name -match 'GPU Core|D3D 3D' } | Select-Object -First 1).Value
       $vu = ($mine | Where-Object { $_.SensorType -eq 'SmallData' -and $_.Name -match 'GPU Memory Used' } | Select-Object -First 1).Value
       $vt = ($mine | Where-Object { $_.SensorType -eq 'SmallData' -and $_.Name -match 'GPU Memory Total' } | Select-Object -First 1).Value
-      $tp = ($mine | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Name -match 'GPU Core|Hot Spot|GPU' } | Select-Object -First 1).Value
+      $tp = ($mine | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Name -match 'GPU Core' } | Select-Object -First 1).Value
+      $hs = ($mine | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Name -match 'Hot Spot|Junction' } | Select-Object -First 1).Value
       $pw = ($mine | Where-Object { $_.SensorType -eq 'Power' -and $_.Name -match 'GPU Package|GPU Core|GPU Power|GPU' } | Select-Object -First 1).Value
       $fn = ($mine | Where-Object { $_.SensorType -eq 'Control' -and $_.Name -match 'GPU Fan' } | Select-Object -First 1).Value
+      $cc = ($mine | Where-Object { $_.SensorType -eq 'Clock' -and $_.Name -match 'GPU Core' } | Select-Object -First 1).Value
+      $mc = ($mine | Where-Object { $_.SensorType -eq 'Clock' -and $_.Name -match 'GPU Memory' } | Select-Object -First 1).Value
       $lhmGpus += @{
         source = if ($ns -match 'Libre') { 'LHM' } else { 'OHM' }
         name = [string]$hw.Name
@@ -1173,14 +1425,17 @@ foreach ($ns in @('root/LibreHardwareMonitor','root/OpenHardwareMonitor')) {
         vram_used_mb = $vu
         vram_total_mb = $vt
         temp_c = $tp
+        hotspot_temp_c = $hs
         power_w = $pw
         fan_pct = $fn
+        core_clock_mhz = $cc
+        mem_clock_mhz = $mc
       }
     }
     break
   }
 }
-@{ adapters = $adapters; wddm_util_pct = $wddmUtil; wddm_vram_used_mb = $wddmVram; lhm_gpus = $lhmGpus } | ConvertTo-Json -Depth 5 -Compress
+@{ adapters = $adapters; wddm_util_pct = $wddmUtil; wddm_vram_used_mb = $wddmVram; wddm_shared_vram_mb = $wddmShared; lhm_gpus = $lhmGpus } | ConvertTo-Json -Depth 5 -Compress
 """
         try:
             res = subprocess.run(
@@ -1238,7 +1493,6 @@ class _MacOsGpuProvider:
                 unit = m.group(2).lower()
                 vram_total_mb = num * 1024.0 if "g" in unit else num
             elif vendor == "Apple" and unified_ram_mb is not None and unified_ram_mb > 0:
-                # Apple Silicon uses unified memory shared between CPU & GPU
                 vram_total_mb = unified_ram_mb
                 unified = True
 
@@ -1255,7 +1509,6 @@ class _MacOsGpuProvider:
 
     @staticmethod
     def parse_ioreg_performance_stats(text: str) -> dict[str, float | None]:
-        """Extract real IOKit IOAccelerator PerformanceStatistics fields if present."""
         util: float | None = None
         vram_used_mb: float | None = None
         temp_c: float | None = None
@@ -1341,6 +1594,7 @@ class _MacOsGpuProvider:
             gpus.append(
                 _finalize_gpu_sample(
                     {
+                        "index": idx,
                         "available": True,
                         "vendor": sg["vendor"],
                         "name": sg["name"],
@@ -1351,9 +1605,6 @@ class _MacOsGpuProvider:
                         "vram_used_mb": stats["vram_used_mb"] if idx == 0 else None,
                         "vram_total_mb": sg.get("vram_total_mb"),
                         "temp_c": stats["temp_c"] if idx == 0 else None,
-                        "power_w": None,
-                        "power_limit_w": None,
-                        "fan_pct": None,
                     }
                 )
             )
@@ -1374,22 +1625,20 @@ class MultiVendorGpuMonitor:
         self._win_wddm = _WindowsWddmProvider() if IS_WINDOWS else None
         self._macos = _MacOsGpuProvider() if IS_MACOS else None
         self._secondary_inventory: list[dict[str, Any]] = []
-        self._inventory_scanned = False
 
-    def sample(self) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        """Return `(primary_gpu_sample, all_detected_gpus)` using real platform providers."""
+    def get_process_vram_mb(self) -> dict[int, float]:
+        return self._nvidia.get_process_vram_mb()
+
+    def sample(self, preferred_index: int | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Return `(primary_gpu_sample, all_detected_full_gpu_samples)` using real platform providers."""
         collected: list[dict[str, Any]] = []
 
-        # 1. NVIDIA native (NVML zero-subprocess -> nvidia-smi fallback)
         nv_gpus = self._nvidia.sample_all()
         collected.extend(nv_gpus)
 
-        # 2. Platform-specific non-NVIDIA / multi-vendor providers
         if IS_LINUX:
-            # Prefer zero-subprocess Linux DRM/sysfs for AMD, Intel, and Other DRM GPUs
             skip_v = {"NVIDIA"} if nv_gpus else set()
             drm_gpus = self._linux_drm.sample_all(skip_vendors=skip_v) if self._linux_drm else []
-            # If ROCm CLI exists and DRM didn't already give rich AMD metrics, merge/use ROCm
             has_rich_amd = any(
                 g["vendor"] == "AMD" and g.get("util_pct") is not None and g.get("vram_total_mb") is not None
                 for g in drm_gpus
@@ -1398,7 +1647,6 @@ class MultiVendorGpuMonitor:
                 rocm_gpus = self._amd_rocm.sample_all()
                 if rocm_gpus:
                     drm_gpus = [g for g in drm_gpus if g["vendor"] != "AMD"] + rocm_gpus
-            # If Intel xpu-smi exists and DRM didn't expose Intel utilization, enrich Intel
             has_rich_intel = any(g["vendor"] == "Intel" and g.get("util_pct") is not None for g in drm_gpus)
             if not has_rich_intel:
                 xpu_gpus = self._intel_xpu.sample_all()
@@ -1408,7 +1656,6 @@ class MultiVendorGpuMonitor:
 
         elif IS_WINDOWS:
             if not nv_gpus:
-                # Try vendor CLIs first (AMD ROCm / Intel xpu-smi) if installed, then WDDM (+ optional LHM/OHM)
                 rocm_gpus = self._amd_rocm.sample_all()
                 xpu_gpus = self._intel_xpu.sample_all()
                 collected.extend(rocm_gpus)
@@ -1419,8 +1666,6 @@ class MultiVendorGpuMonitor:
                     if wg["vendor"] not in existing_vendors:
                         collected.append(wg)
             else:
-                # NVML already covers primary NVIDIA GPU with zero subprocess overhead.
-                # Keep any secondary adapters if already inventoried without polling PowerShell every second.
                 for sec in self._secondary_inventory:
                     if sec["vendor"] != "NVIDIA":
                         collected.append(sec)
@@ -1429,29 +1674,21 @@ class MultiVendorGpuMonitor:
             if self._macos:
                 collected.extend(self._macos.sample_all())
 
-        primary = _pick_primary_gpu(collected)
+        primary = _pick_primary_gpu(collected, preferred_index=preferred_index)
         if primary is None:
             return _finalize_gpu_sample(_empty_gpu_sample()), []
 
-        summaries: list[dict[str, Any]] = []
-        for g in collected:
-            summaries.append(
-                {
-                    "vendor": g.get("vendor") or "",
-                    "name": g.get("name") or "",
-                    "provider": g.get("provider") or "",
-                    "driver_version": g.get("driver_version") or "",
-                    "vram_total_mb": g.get("vram_total_mb"),
-                    "is_discrete": bool(g.get("is_discrete")),
-                    "unified_memory": bool(g.get("unified_memory")),
-                    "is_primary": g is primary,
-                }
-            )
-        return primary, summaries
+        full_list: list[dict[str, Any]] = []
+        for idx, g in enumerate(collected):
+            entry = dict(g)
+            entry["index"] = idx
+            entry["is_primary"] = g is primary
+            full_list.append(entry)
+        return primary, full_list
 
 
 # ---------------------------------------------------------------------------
-# Cross-Platform CPU Utilization, RAM & Thermal Readers
+# Cross-Platform CPU, RAM, Disk I/O, Network & Thermal Readers
 # ---------------------------------------------------------------------------
 class _FileTime(ctypes.Structure):
     _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
@@ -1476,8 +1713,19 @@ class _CpuRamReader:
         self._prev_idle = 0
         self._prev_total = 0
         self._has_baseline = False
+        self._prev_cores: dict[int, tuple[int, int]] = {}
+        self._prev_rapl_uj: tuple[float, int] | None = None
+        self._prev_disk_io: tuple[float, int, int] | None = None
+        self._prev_net_io: tuple[float, int, int] | None = None
+
         self._cpu_name = self._detect_cpu_name()
         self._logical_cores = os.cpu_count() or 1
+        self._physical_cores = self._detect_physical_cores()
+        self._architecture = platform.machine() or "Unknown"
+        self._instruction_sets = self._detect_instruction_sets()
+        self._ram_static: dict[str, Any] = {"speed_mhz": None, "mem_type": ""}
+        self._net_adapter: dict[str, str] = {"name": "", "connection_type": ""}
+
         self.cpu_provider = (
             "Win32 GetSystemTimes"
             if IS_WINDOWS
@@ -1488,7 +1736,6 @@ class _CpuRamReader:
             if IS_WINDOWS
             else ("Linux /proc/meminfo" if IS_LINUX else ("macOS sysctl/vm_stat" if IS_MACOS else "Unavailable"))
         )
-        # Prime baseline CPU delta with a tiny pause so first sample can compute a real delta
         self.read_cpu_pct()
         if IS_WINDOWS or IS_LINUX:
             time.sleep(0.02)
@@ -1528,6 +1775,130 @@ class _CpuRamReader:
             except Exception:
                 pass
         return platform.processor() or platform.machine() or "CPU"
+
+    @staticmethod
+    def _detect_physical_cores() -> int | None:
+        if IS_LINUX:
+            try:
+                pairs: set[tuple[str, str]] = set()
+                phys_id = ""
+                for ln in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if ln.startswith("physical id"):
+                        phys_id = ln.split(":", 1)[1].strip()
+                    elif ln.startswith("core id"):
+                        pairs.add((phys_id, ln.split(":", 1)[1].strip()))
+                if pairs:
+                    return len(pairs)
+            except Exception:
+                pass
+        elif IS_MACOS:
+            try:
+                r = subprocess.run(["sysctl", "-n", "hw.physicalcpu"], capture_output=True, text=True, timeout=1.5, check=False)
+                if r.returncode == 0 and r.stdout.strip().isdigit():
+                    return int(r.stdout.strip())
+            except Exception:
+                pass
+        return None
+
+    @staticmethod
+    def _detect_instruction_sets() -> list[str]:
+        found: list[str] = []
+        if IS_LINUX:
+            try:
+                txt = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").lower()
+                for flag, label in (
+                    ("avx512f", "AVX-512"),
+                    ("avx2", "AVX2"),
+                    ("avx", "AVX"),
+                    ("fma", "FMA"),
+                    ("sse4_2", "SSE4.2"),
+                    ("aes", "AES-NI"),
+                    ("asimd", "NEON"),
+                ):
+                    if re.search(rf"\b{flag}\b", txt):
+                        found.append(label)
+            except Exception:
+                pass
+        elif IS_WINDOWS:
+            try:
+                k32 = ctypes.windll.kernel32
+                # PF_SSE4_2_INSTRUCTIONS_AVAILABLE=38, PF_AVX_INSTRUCTIONS_AVAILABLE=39, PF_AVX2=40, PF_AVX512F=41
+                for code, label in ((41, "AVX-512"), (40, "AVX2"), (39, "AVX"), (38, "SSE4.2")):
+                    if k32.IsProcessorFeaturePresent(code):
+                        found.append(label)
+            except Exception:
+                pass
+        elif IS_MACOS and "arm" in (platform.machine() or "").lower():
+            found.append("ARM64 / NEON")
+        return found
+
+    def read_cpu_clock_mhz(self) -> int | None:
+        if IS_LINUX:
+            try:
+                vals: list[float] = []
+                for ln in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if ln.lower().startswith("cpu mhz"):
+                        v = _safe_float(ln.split(":", 1)[1])
+                        if v and v > 100:
+                            vals.append(v)
+                if vals:
+                    return int(round(sum(vals) / len(vals)))
+            except Exception:
+                pass
+        elif IS_WINDOWS:
+            try:
+                import winreg
+
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as k:
+                    mhz, _ = winreg.QueryValueEx(k, "~MHz")
+                    if int(mhz) > 100:
+                        return int(mhz)
+            except Exception:
+                pass
+        return None
+
+    def read_per_core_util(self) -> list[float]:
+        """Return per-core utilization percentages on Linux /proc/stat (empty if unavailable)."""
+        if not IS_LINUX:
+            return []
+        try:
+            out: list[float] = []
+            for ln in Path("/proc/stat").read_text(encoding="utf-8").splitlines()[1:]:
+                m = re.match(r"^cpu(\d+)\s+(.+)$", ln)
+                if not m:
+                    break
+                cid = int(m.group(1))
+                nums = [int(x) for x in m.group(2).split()[:8]]
+                idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+                total = sum(nums)
+                prev = self._prev_cores.get(cid)
+                self._prev_cores[cid] = (idle, total)
+                if prev is not None and total > prev[1]:
+                    pct = max(0.0, min(100.0, (1.0 - ((idle - prev[0]) / (total - prev[1]))) * 100.0))
+                    out.append(round(pct, 1))
+            return out
+        except Exception:
+            return []
+
+    def read_cpu_power_w(self) -> float | None:
+        """Read CPU package power from Linux RAPL sysfs when readable (never fabricated)."""
+        if not IS_LINUX:
+            return None
+        rapl = Path("/sys/class/powercap/intel-rapl:0/energy_uj")
+        if not rapl.exists():
+            return None
+        try:
+            uj = int(rapl.read_text(encoding="utf-8").strip())
+            now = time.monotonic()
+            prev = self._prev_rapl_uj
+            self._prev_rapl_uj = (now, uj)
+            if prev is not None and now > prev[0] and uj >= prev[1]:
+                watts = ((uj - prev[1]) / 1_000_000.0) / (now - prev[0])
+                if 0.0 <= watts < 600.0:
+                    return round(watts, 1)
+        except Exception:
+            pass
+        return None
 
     def read_cpu_pct(self) -> float | None:
         if IS_WINDOWS:
@@ -1576,20 +1947,51 @@ class _CpuRamReader:
 
         return None
 
-    def read_ram(self) -> tuple[float | None, float | None, float | None]:
-        """Return `(used_gb, total_gb, pct)` or `(None, None, None)` if unavailable."""
+    def read_ram_detailed(self) -> dict[str, Any]:
+        """Return detailed RAM breakdown (`used_gb`, `total_gb`, `available_gb`, `committed_gb`, `cached_gb`, `swap_*`, `pct`, `pressure`)."""
+        base: dict[str, Any] = {
+            "used_gb": None,
+            "total_gb": None,
+            "available_gb": None,
+            "committed_gb": None,
+            "cached_gb": None,
+            "swap_used_gb": None,
+            "swap_total_gb": None,
+            "pct": None,
+            "pressure": "Unknown",
+            "speed_mhz": self._ram_static.get("speed_mhz"),
+            "mem_type": self._ram_static.get("mem_type") or "",
+        }
         if IS_WINDOWS:
             try:
                 st = _MemoryStatusEx()
                 st.dwLength = ctypes.sizeof(_MemoryStatusEx)
                 if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)) and st.ullTotalPhys > 0:
-                    total_gb = st.ullTotalPhys / (1024.0**3)
-                    used_gb = (st.ullTotalPhys - st.ullAvailPhys) / (1024.0**3)
+                    gb = 1024.0**3
+                    total_gb = st.ullTotalPhys / gb
+                    avail_gb = st.ullAvailPhys / gb
+                    used_gb = max(0.0, total_gb - avail_gb)
                     pct = (used_gb / total_gb) * 100.0
-                    return round(used_gb, 2), round(total_gb, 2), round(pct, 1)
+                    commit_total = st.ullTotalPageFile / gb
+                    commit_used = max(0.0, (st.ullTotalPageFile - st.ullAvailPageFile) / gb)
+                    swap_total = max(0.0, commit_total - total_gb)
+                    swap_used = max(0.0, commit_used - used_gb)
+                    base.update(
+                        {
+                            "used_gb": round(used_gb, 2),
+                            "total_gb": round(total_gb, 2),
+                            "available_gb": round(avail_gb, 2),
+                            "committed_gb": round(commit_used, 2),
+                            "swap_total_gb": round(swap_total, 2) if swap_total > 0.05 else 0.0,
+                            "swap_used_gb": round(swap_used, 2) if swap_total > 0.05 else 0.0,
+                            "pct": round(pct, 1),
+                            "pressure": "Critical" if pct >= 92 else ("High" if pct >= 82 else ("Moderate" if pct >= 65 else "Normal")),
+                        }
+                    )
+                    return base
             except Exception:
                 pass
-            return None, None, None
+            return base
 
         if IS_LINUX:
             try:
@@ -1600,16 +2002,36 @@ class _CpuRamReader:
                     k, v = line.split(":", 1)
                     parts = v.strip().split()
                     if parts and parts[0].isdigit():
-                        info[k] = int(parts[0])  # KiB
+                        info[k] = int(parts[0])
                 total_kb = info.get("MemTotal", 0)
                 avail_kb = info.get("MemAvailable", info.get("MemFree", 0))
                 if total_kb > 0:
-                    total_gb = total_kb / (1024.0 * 1024.0)
-                    used_gb = max(0.0, (total_kb - avail_kb) / (1024.0 * 1024.0))
-                    return round(used_gb, 2), round(total_gb, 2), round((used_gb / total_gb) * 100.0, 1)
+                    div = 1024.0 * 1024.0
+                    total_gb = total_kb / div
+                    avail_gb = avail_kb / div
+                    used_gb = max(0.0, total_gb - avail_gb)
+                    pct = (used_gb / total_gb) * 100.0
+                    cached_gb = (info.get("Cached", 0) + info.get("Buffers", 0)) / div
+                    commit_gb = info.get("Committed_AS", 0) / div if "Committed_AS" in info else None
+                    swap_tot = info.get("SwapTotal", 0) / div
+                    swap_used = max(0.0, (info.get("SwapTotal", 0) - info.get("SwapFree", 0)) / div)
+                    base.update(
+                        {
+                            "used_gb": round(used_gb, 2),
+                            "total_gb": round(total_gb, 2),
+                            "available_gb": round(avail_gb, 2),
+                            "committed_gb": round(commit_gb, 2) if commit_gb is not None else None,
+                            "cached_gb": round(cached_gb, 2),
+                            "swap_total_gb": round(swap_tot, 2),
+                            "swap_used_gb": round(swap_used, 2),
+                            "pct": round(pct, 1),
+                            "pressure": "Critical" if pct >= 92 else ("High" if pct >= 82 else ("Moderate" if pct >= 65 else "Normal")),
+                        }
+                    )
+                    return base
             except Exception:
                 pass
-            return None, None, None
+            return base
 
         if IS_MACOS:
             try:
@@ -1624,25 +2046,186 @@ class _CpuRamReader:
                         m = re.match(r"^([^:]+):\s+(\d+)\.", ln.strip())
                         if m:
                             pages[m.group(1).strip().lower()] = int(m.group(2))
-                    active = pages.get("pages active", 0)
-                    wired = pages.get("pages wired down", 0)
-                    compressed = pages.get("pages occupied by compressor", 0)
-                    used_bytes = (active + wired + compressed) * page_sz
+                    used_bytes = (
+                        pages.get("pages active", 0)
+                        + pages.get("pages wired down", 0)
+                        + pages.get("pages occupied by compressor", 0)
+                    ) * page_sz
                     if total_bytes > 0:
-                        total_gb = total_bytes / (1024.0**3)
-                        used_gb = min(total_gb, max(0.0, used_bytes / (1024.0**3)))
-                        return round(used_gb, 2), round(total_gb, 2), round((used_gb / total_gb) * 100.0, 1)
+                        gb = 1024.0**3
+                        total_gb = total_bytes / gb
+                        used_gb = min(total_gb, max(0.0, used_bytes / gb))
+                        avail_gb = max(0.0, total_gb - used_gb)
+                        pct = (used_gb / total_gb) * 100.0
+                        base.update(
+                            {
+                                "used_gb": round(used_gb, 2),
+                                "total_gb": round(total_gb, 2),
+                                "available_gb": round(avail_gb, 2),
+                                "pct": round(pct, 1),
+                                "pressure": "Critical" if pct >= 92 else ("High" if pct >= 82 else ("Moderate" if pct >= 65 else "Normal")),
+                            }
+                        )
+                        return base
             except Exception:
                 pass
-            return None, None, None
+        return base
 
-        return None, None, None
+    def read_ram(self) -> tuple[float | None, float | None, float | None]:
+        d = self.read_ram_detailed()
+        return d["used_gb"], d["total_gb"], d["pct"]
+
+    def read_disk_io_mbps(self) -> tuple[float | None, float | None]:
+        """Zero-subprocess disk read/write MB/s on Linux (/proc/diskstats); honest None when unavailable."""
+        if not IS_LINUX:
+            return None, None
+        try:
+            read_sec = 0
+            write_sec = 0
+            for ln in Path("/proc/diskstats").read_text(encoding="utf-8").splitlines():
+                parts = ln.split()
+                if len(parts) < 14:
+                    continue
+                dev = parts[2]
+                # Whole block devices only (nvme0n1, sda, vda — skip partitions like sda1 or loop/ram)
+                if re.fullmatch(r"(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme\d+n\d+)", dev):
+                    read_sec += int(parts[5])
+                    write_sec += int(parts[9])
+            now = time.monotonic()
+            prev = self._prev_disk_io
+            self._prev_disk_io = (now, read_sec, write_sec)
+            if prev is not None and now > prev[0]:
+                dt = now - prev[0]
+                r_mb = max(0.0, (read_sec - prev[1]) * 512.0 / (1024.0 * 1024.0) / dt)
+                w_mb = max(0.0, (write_sec - prev[2]) * 512.0 / (1024.0 * 1024.0) / dt)
+                return round(r_mb, 2), round(w_mb, 2)
+        except Exception:
+            pass
+        return None, None
+
+    def read_network_io(self) -> dict[str, Any]:
+        """Zero-subprocess network throughput (Linux /proc/net/dev; Windows iphlpapi GetIfTable)."""
+        res: dict[str, Any] = {
+            "adapter": self._net_adapter.get("name") or "",
+            "connection_type": self._net_adapter.get("connection_type") or "",
+            "download_mbps": None,
+            "upload_mbps": None,
+        }
+        rx_total: int | None = None
+        tx_total: int | None = None
+
+        if IS_LINUX:
+            try:
+                rx_sum = 0
+                tx_sum = 0
+                best_iface = ""
+                best_bytes = -1
+                for ln in Path("/proc/net/dev").read_text(encoding="utf-8").splitlines()[2:]:
+                    if ":" not in ln:
+                        continue
+                    iface, data = ln.split(":", 1)
+                    iface = iface.strip()
+                    if iface == "lo" or iface.startswith(("docker", "br-", "veth")):
+                        continue
+                    cols = data.split()
+                    if len(cols) >= 10:
+                        rx_b = int(cols[0])
+                        tx_b = int(cols[8])
+                        rx_sum += rx_b
+                        tx_sum += tx_b
+                        if (rx_b + tx_b) > best_bytes:
+                            best_bytes = rx_b + tx_b
+                            best_iface = iface
+                rx_total, tx_total = rx_sum, tx_sum
+                if best_iface:
+                    res["adapter"] = best_iface
+                    res["connection_type"] = "Wi-Fi" if best_iface.startswith(("wl", "wifi")) else "Ethernet"
+                    self._net_adapter = {"name": res["adapter"], "connection_type": res["connection_type"]}
+            except Exception:
+                pass
+        elif IS_WINDOWS:
+            try:
+                # Win32 GetIfTable (MIB_IFROW) in iphlpapi.dll — zero subprocess, fast 32-bit/64-bit safe
+                class _MibIfRow(ctypes.Structure):
+                    _fields_ = [
+                        ("wszName", ctypes.c_wchar * 256),
+                        ("dwIndex", ctypes.c_uint32),
+                        ("dwType", ctypes.c_uint32),
+                        ("dwMtu", ctypes.c_uint32),
+                        ("dwSpeed", ctypes.c_uint32),
+                        ("dwPhysAddrLen", ctypes.c_uint32),
+                        ("bPhysAddr", ctypes.c_ubyte * 8),
+                        ("dwAdminStatus", ctypes.c_uint32),
+                        ("dwOperStatus", ctypes.c_uint32),
+                        ("dwLastChange", ctypes.c_uint32),
+                        ("dwInOctets", ctypes.c_uint32),
+                        ("dwInUcastPkts", ctypes.c_uint32),
+                        ("dwInNUcastPkts", ctypes.c_uint32),
+                        ("dwInDiscards", ctypes.c_uint32),
+                        ("dwInErrors", ctypes.c_uint32),
+                        ("dwInUnknownProtos", ctypes.c_uint32),
+                        ("dwOutOctets", ctypes.c_uint32),
+                        ("dwOutUcastPkts", ctypes.c_uint32),
+                        ("dwOutNUcastPkts", ctypes.c_uint32),
+                        ("dwOutDiscards", ctypes.c_uint32),
+                        ("dwOutErrors", ctypes.c_uint32),
+                        ("dwOutQLen", ctypes.c_uint32),
+                        ("dwDescrLen", ctypes.c_uint32),
+                        ("bDescr", ctypes.c_char * 256),
+                    ]
+
+                iphlp = ctypes.windll.iphlpapi
+                buf_sz = ctypes.c_uint32(0)
+                iphlp.GetIfTable(None, ctypes.byref(buf_sz), False)
+                if buf_sz.value > 0:
+                    buf = ctypes.create_string_buffer(buf_sz.value)
+                    if iphlp.GetIfTable(buf, ctypes.byref(buf_sz), False) == 0:
+                        num = ctypes.c_uint32.from_buffer(buf, 0).value
+                        rx_sum = 0
+                        tx_sum = 0
+                        best_name = ""
+                        best_type = ""
+                        best_oct = -1
+                        row_sz = ctypes.sizeof(_MibIfRow)
+                        for i in range(min(num, 64)):
+                            off = 4 + i * row_sz
+                            if off + row_sz > buf_sz.value:
+                                break
+                            row = _MibIfRow.from_buffer(buf, off)
+                            # dwType: 6 = Ethernet, 71 = IEEE80211 Wi-Fi; dwOperStatus 4/5 = operational
+                            if row.dwType in (6, 71) and row.dwOperStatus in (4, 5):
+                                rx_sum += int(row.dwInOctets)
+                                tx_sum += int(row.dwOutOctets)
+                                tot = int(row.dwInOctets) + int(row.dwOutOctets)
+                                if tot > best_oct:
+                                    best_oct = tot
+                                    best_name = bytes(row.bDescr[: min(row.dwDescrLen, 255)]).decode("utf-8", errors="ignore").strip("\x00 ")
+                                    best_type = "Wi-Fi" if row.dwType == 71 else "Ethernet"
+                        if best_oct >= 0:
+                            rx_total, tx_total = rx_sum, tx_sum
+                            res["adapter"] = best_name or "Network Adapter"
+                            res["connection_type"] = best_type
+                            self._net_adapter = {"name": res["adapter"], "connection_type": best_type}
+            except Exception:
+                pass
+
+        if rx_total is not None and tx_total is not None:
+            now = time.monotonic()
+            prev = self._prev_net_io
+            self._prev_net_io = (now, rx_total, tx_total)
+            if prev is not None and now > prev[0]:
+                dt = now - prev[0]
+                d_rx = rx_total - prev[1]
+                d_tx = tx_total - prev[2]
+                if d_rx >= 0 and d_tx >= 0:
+                    res["download_mbps"] = round(d_rx / (1024.0 * 1024.0) / dt, 2)
+                    res["upload_mbps"] = round(d_tx / (1024.0 * 1024.0) / dt, 2)
+        return res
 
 
 def probe_cpu_temperature() -> tuple[float | None, str]:
     """Best-effort cross-platform CPU temperature probe -> `(temp_c, source_label)`."""
     if IS_LINUX:
-        # 1. hwmon coretemp (Intel) / k10temp & zenpower (AMD) / cpu / acpitz
         hwmon_root = Path("/sys/class/hwmon")
         if hwmon_root.exists():
             preferred: list[Path] = []
@@ -1665,7 +2248,6 @@ def probe_cpu_temperature() -> tuple[float | None, str]:
                             return round(val, 1), f"hwmon ({nm or d.name})"
                     except Exception:
                         continue
-        # 2. thermal_zone
         tz_root = Path("/sys/class/thermal")
         if tz_root.exists():
             for tz in sorted(tz_root.glob("thermal_zone*")):
@@ -1678,7 +2260,6 @@ def probe_cpu_temperature() -> tuple[float | None, str]:
         return None, "Unavailable (no OS thermal sensor)"
 
     if IS_WINDOWS:
-        # Check LibreHardwareMonitor -> OpenHardwareMonitor -> ThermalZoneInformation in one fast PowerShell call
         ps = (
             "$r = $null; "
             "foreach ($ns in @('root/LibreHardwareMonitor','root/OpenHardwareMonitor')) { "
@@ -1723,25 +2304,42 @@ def probe_cpu_temperature() -> tuple[float | None, str]:
 
 
 # ---------------------------------------------------------------------------
-# Hardware Settings & Performance Profile State
+# Hardware & Monitoring Settings State
 # ---------------------------------------------------------------------------
 @dataclass
 class HardwareSettings:
-    profile: str = "auto"  # auto | max_performance | balanced | eco_quiet | low_vram | custom
+    profile: str = "auto"  # auto | max_performance | balanced | eco_quiet | low_vram | background | custom
     vram_mode: str = "auto"  # auto | highvram | normalvram | lowvram
     reserve_vram_gb: float = 2.0
     auto_free_after_job: bool = False
     auto_free_vram_pct: float = 92.0  # 0 = disabled
     auto_free_idle_sec: int = 0       # 0 = disabled
+    # Extended Resource Manager performance & scheduling controls
+    preferred_gpu_index: int | None = None
+    reserved_ram_gb: float = 8.0
+    max_concurrent_jobs: int = 1
+    pause_queue_on_high_vram: bool = False
+    enable_cpu_offload: bool = False
+    max_cache_gb: float = 20.0
+    min_free_disk_gb: float = 15.0
+    pinned_models: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "profile": self.profile,
             "vram_mode": self.vram_mode,
-            "reserve_vram_gb": round(max(0.5, min(12.0, float(self.reserve_vram_gb))), 1),
+            "reserve_vram_gb": round(max(0.5, min(16.0, float(self.reserve_vram_gb))), 1),
             "auto_free_after_job": bool(self.auto_free_after_job),
             "auto_free_vram_pct": round(max(0.0, min(99.0, float(self.auto_free_vram_pct))), 1),
             "auto_free_idle_sec": max(0, min(3600, int(self.auto_free_idle_sec))),
+            "preferred_gpu_index": self.preferred_gpu_index,
+            "reserved_ram_gb": round(max(1.0, min(64.0, float(self.reserved_ram_gb))), 1),
+            "max_concurrent_jobs": max(1, min(4, int(self.max_concurrent_jobs))),
+            "pause_queue_on_high_vram": bool(self.pause_queue_on_high_vram),
+            "enable_cpu_offload": bool(self.enable_cpu_offload),
+            "max_cache_gb": round(max(2.0, min(500.0, float(self.max_cache_gb))), 1),
+            "min_free_disk_gb": round(max(2.0, min(200.0, float(self.min_free_disk_gb))), 1),
+            "pinned_models": list(self.pinned_models),
         }
 
     @classmethod
@@ -1757,7 +2355,7 @@ class HardwareSettings:
             s.vram_mode = vm
         if raw.get("reserve_vram_gb") is not None:
             try:
-                s.reserve_vram_gb = max(0.5, min(12.0, float(raw["reserve_vram_gb"])))
+                s.reserve_vram_gb = max(0.5, min(16.0, float(raw["reserve_vram_gb"])))
             except (TypeError, ValueError):
                 pass
         if "auto_free_after_job" in raw:
@@ -1772,14 +2370,152 @@ class HardwareSettings:
                 s.auto_free_idle_sec = max(0, min(3600, int(raw["auto_free_idle_sec"])))
             except (TypeError, ValueError):
                 pass
+        if "preferred_gpu_index" in raw:
+            val = raw.get("preferred_gpu_index")
+            s.preferred_gpu_index = int(val) if isinstance(val, int) and val >= 0 else None
+        if raw.get("reserved_ram_gb") is not None:
+            try:
+                s.reserved_ram_gb = max(1.0, min(64.0, float(raw["reserved_ram_gb"])))
+            except (TypeError, ValueError):
+                pass
+        if raw.get("max_concurrent_jobs") is not None:
+            try:
+                s.max_concurrent_jobs = max(1, min(4, int(raw["max_concurrent_jobs"])))
+            except (TypeError, ValueError):
+                pass
+        if "pause_queue_on_high_vram" in raw:
+            s.pause_queue_on_high_vram = bool(raw["pause_queue_on_high_vram"])
+        if "enable_cpu_offload" in raw:
+            s.enable_cpu_offload = bool(raw["enable_cpu_offload"])
+        if raw.get("max_cache_gb") is not None:
+            try:
+                s.max_cache_gb = max(2.0, min(500.0, float(raw["max_cache_gb"])))
+            except (TypeError, ValueError):
+                pass
+        if raw.get("min_free_disk_gb") is not None:
+            try:
+                s.min_free_disk_gb = max(2.0, min(200.0, float(raw["min_free_disk_gb"])))
+            except (TypeError, ValueError):
+                pass
+        if isinstance(raw.get("pinned_models"), list):
+            s.pinned_models = [str(x) for x in raw["pinned_models"] if x]
         return s
+
+
+@dataclass
+class MonitoringSettings:
+    enabled: bool = True
+    paused: bool = False
+    refresh_ms: int = 1000  # 250 | 500 | 1000 | 2000 | 5000 | 10000
+    reduce_when_closed: bool = True
+    reduce_when_idle: bool = True
+    history_enabled: bool = True
+    history_retention_hours: int = 24
+    # Alert thresholds
+    warn_gpu_pct: float = 95.0
+    warn_vram_pct: float = 88.0
+    warn_cpu_pct: float = 92.0
+    warn_ram_pct: float = 88.0
+    warn_temp_c: float = 83.0
+    warn_storage_gb: float = 15.0
+    warn_cooldown_sec: int = 60
+    show_toolbar_warnings: bool = True
+    desktop_notifications: bool = False
+    # Appearance & Display
+    temp_unit: str = "C"               # C | F
+    mem_unit: str = "GB"               # GB | GiB | MB
+    ring_metric: str = "gpu"           # gpu | vram | cpu | ram | pressure
+    density: str = "comfortable"       # comfortable | compact
+    reduced_motion: bool = False
+    default_display_mode: str = "floating"  # floating | docked | expanded
+    remember_layout: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": bool(self.enabled),
+            "paused": bool(self.paused),
+            "refresh_ms": int(self.refresh_ms),
+            "reduce_when_closed": bool(self.reduce_when_closed),
+            "reduce_when_idle": bool(self.reduce_when_idle),
+            "history_enabled": bool(self.history_enabled),
+            "history_retention_hours": max(1, min(720, int(self.history_retention_hours))),
+            "warn_gpu_pct": round(max(50.0, min(100.0, float(self.warn_gpu_pct))), 1),
+            "warn_vram_pct": round(max(50.0, min(99.0, float(self.warn_vram_pct))), 1),
+            "warn_cpu_pct": round(max(50.0, min(100.0, float(self.warn_cpu_pct))), 1),
+            "warn_ram_pct": round(max(50.0, min(99.0, float(self.warn_ram_pct))), 1),
+            "warn_temp_c": round(max(55.0, min(105.0, float(self.warn_temp_c))), 1),
+            "warn_storage_gb": round(max(1.0, min(500.0, float(self.warn_storage_gb))), 1),
+            "warn_cooldown_sec": max(5, min(3600, int(self.warn_cooldown_sec))),
+            "show_toolbar_warnings": bool(self.show_toolbar_warnings),
+            "desktop_notifications": bool(self.desktop_notifications),
+            "temp_unit": self.temp_unit if self.temp_unit in ("C", "F") else "C",
+            "mem_unit": self.mem_unit if self.mem_unit in ("GB", "GiB", "MB") else "GB",
+            "ring_metric": self.ring_metric if self.ring_metric in ("gpu", "vram", "cpu", "ram", "pressure") else "gpu",
+            "density": self.density if self.density in ("comfortable", "compact") else "comfortable",
+            "reduced_motion": bool(self.reduced_motion),
+            "default_display_mode": self.default_display_mode
+            if self.default_display_mode in ("floating", "docked", "expanded")
+            else "floating",
+            "remember_layout": bool(self.remember_layout),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> MonitoringSettings:
+        m = cls()
+        if not isinstance(raw, dict):
+            return m
+        for bkey in (
+            "enabled",
+            "paused",
+            "reduce_when_closed",
+            "reduce_when_idle",
+            "history_enabled",
+            "show_toolbar_warnings",
+            "desktop_notifications",
+            "reduced_motion",
+            "remember_layout",
+        ):
+            if bkey in raw and raw[bkey] is not None:
+                setattr(m, bkey, bool(raw[bkey]))
+        if raw.get("refresh_ms") in (250, 500, 1000, 2000, 5000, 10000):
+            m.refresh_ms = int(raw["refresh_ms"])
+        for ikey, lo, hi in (("history_retention_hours", 1, 720), ("warn_cooldown_sec", 5, 3600)):
+            if raw.get(ikey) is not None:
+                try:
+                    setattr(m, ikey, max(lo, min(hi, int(raw[ikey]))))
+                except (TypeError, ValueError):
+                    pass
+        for fkey, lo, hi in (
+            ("warn_gpu_pct", 50.0, 100.0),
+            ("warn_vram_pct", 50.0, 99.0),
+            ("warn_cpu_pct", 50.0, 100.0),
+            ("warn_ram_pct", 50.0, 99.0),
+            ("warn_temp_c", 55.0, 105.0),
+            ("warn_storage_gb", 1.0, 500.0),
+        ):
+            if raw.get(fkey) is not None:
+                try:
+                    setattr(m, fkey, max(lo, min(hi, float(raw[fkey]))))
+                except (TypeError, ValueError):
+                    pass
+        if raw.get("temp_unit") in ("C", "F"):
+            m.temp_unit = str(raw["temp_unit"])
+        if raw.get("mem_unit") in ("GB", "GiB", "MB"):
+            m.mem_unit = str(raw["mem_unit"])
+        if raw.get("ring_metric") in ("gpu", "vram", "cpu", "ram", "pressure"):
+            m.ring_metric = str(raw["ring_metric"])
+        if raw.get("density") in ("comfortable", "compact"):
+            m.density = str(raw["density"])
+        if raw.get("default_display_mode") in ("floating", "docked", "expanded"):
+            m.default_display_mode = str(raw["default_display_mode"])
+        return m
 
 
 # ---------------------------------------------------------------------------
 # Central HardwareMonitor Service
 # ---------------------------------------------------------------------------
 class HardwareMonitor:
-    """Background 1s live hardware telemetry, compatibility advisor, auto memory manager & benchmarker."""
+    """Background live hardware telemetry, tiered history, compatibility advisor, auto memory manager & benchmarker."""
 
     def __init__(self, workspace_dir: Path | None = None, gpu_monitor: MultiVendorGpuMonitor | None = None) -> None:
         self._lock = threading.RLock()
@@ -1788,22 +2524,31 @@ class HardwareMonitor:
         self._cpu_ram = _CpuRamReader()
 
         self.settings = HardwareSettings()
+        self.monitoring = MonitoringSettings()
         self._running = False
         self._thread: threading.Thread | None = None
 
-        # Latest honest nullable sample & rolling 60s sparkline history
+        # Latest honest nullable samples
         self._latest_gpu: dict[str, Any] = _finalize_gpu_sample(_empty_gpu_sample())
         self._detected_gpus: list[dict[str, Any]] = []
         self._cpu_util_pct: float | None = None
+        self._cpu_clock_mhz: int | None = None
+        self._cpu_per_core: list[float] = []
+        self._cpu_power_w: float | None = None
         self._cpu_temp_c: float | None = None
         self._cpu_temp_source: str = "Probing…"
         self._last_cpu_temp_ts: float = 0.0
+        self._ram_detailed: dict[str, Any] = {}
         self._ram_used_gb: float | None = None
         self._ram_total_gb: float | None = None
         self._ram_pct: float | None = None
         self._storage: list[dict[str, Any]] = []
+        self._disk_read_mbps: float | None = None
+        self._disk_write_mbps: float | None = None
+        self._network: dict[str, Any] = {"adapter": "", "connection_type": "", "download_mbps": None, "upload_mbps": None}
         self._last_sample_ts: float = 0.0
 
+        # Legacy 60s dict kept in sync + tiered history buffers
         self._history: dict[str, list[float | None]] = {
             "gpu_util": [],
             "vram_pct": [],
@@ -1811,6 +2556,36 @@ class HardwareMonitor:
             "ram_pct": [],
             "gpu_temp": [],
             "gpu_power": [],
+        }
+        self._hist_1s: list[dict[str, Any]] = []
+        self._hist_10s: list[dict[str, Any]] = []
+        self._hist_5m: list[dict[str, Any]] = []
+        self._per_gpu_history: dict[str, list[float | None]] = {}
+        self._last_10s_rollup_ts: float = 0.0
+        self._last_5m_rollup_ts: float = 0.0
+        self._last_hist_persist_ts: float = 0.0
+
+        # Session statistics
+        self._session_start_ts: float = time.time()
+        self._stats: dict[str, Any] = {
+            "samples": 0,
+            "gpu_util_sum": 0.0,
+            "gpu_util_n": 0,
+            "gpu_util_peak": None,
+            "vram_pct_sum": 0.0,
+            "vram_pct_n": 0,
+            "vram_pct_peak": None,
+            "cpu_util_sum": 0.0,
+            "cpu_util_n": 0,
+            "cpu_util_peak": None,
+            "ram_pct_peak": None,
+            "gpu_temp_max": None,
+            "cpu_temp_max": None,
+            "thermal_throttle_events": 0,
+            "oom_events": 0,
+            "backend_disconnects": 0,
+            "failed_generations": 0,
+            "total_gen_time_sec": 0.0,
         }
 
         # Memory management tracking
@@ -1826,6 +2601,9 @@ class HardwareMonitor:
         self._bench_runs: list[dict[str, Any]] = []
         self._job_benchmarks: list[dict[str, Any]] = []
 
+        # Load any persisted workspace settings/benchmarks/history before first sample
+        self._load_persisted()
+
         # Initial synchronous sample so first API call has real data immediately
         self.sample_once(probe_temp=False)
 
@@ -1836,6 +2614,10 @@ class HardwareMonitor:
     @property
     def benchmarks_file(self) -> Path:
         return self.workspace_dir / "hardware_benchmarks.json"
+
+    @property
+    def history_file(self) -> Path:
+        return self.workspace_dir / "hardware_history.json"
 
     def configure_workspace(self, workspace_dir: Path) -> None:
         with self._lock:
@@ -1848,6 +2630,8 @@ class HardwareMonitor:
                 try:
                     raw = json.loads(self.settings_file.read_text(encoding="utf-8"))
                     self.settings = HardwareSettings.from_dict(raw)
+                    if isinstance(raw.get("monitoring"), dict):
+                        self.monitoring = MonitoringSettings.from_dict(raw["monitoring"])
                 except Exception:
                     pass
             if self.benchmarks_file.exists():
@@ -1858,12 +2642,22 @@ class HardwareMonitor:
                         self._job_benchmarks = list(raw_b.get("job_runs") or [])[:_MAX_JOB_BENCHMARKS]
                 except Exception:
                     pass
+            if self.history_file.exists() and not self._hist_10s and not self._hist_5m:
+                try:
+                    raw_h = json.loads(self.history_file.read_text(encoding="utf-8"))
+                    if isinstance(raw_h, dict):
+                        self._hist_10s = list(raw_h.get("tier_10s") or [])[-_MAX_10S_POINTS:]
+                        self._hist_5m = list(raw_h.get("tier_5m") or [])[-_MAX_5M_POINTS:]
+                except Exception:
+                    pass
 
     def _save_settings_locked(self) -> None:
         try:
             self.settings_file.parent.mkdir(parents=True, exist_ok=True)
+            payload = self.settings.to_dict()
+            payload["monitoring"] = self.monitoring.to_dict()
             tmp = self.settings_file.with_name(f"{self.settings_file.name}.tmp")
-            tmp.write_text(json.dumps(self.settings.to_dict(), indent=2), encoding="utf-8")
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
             tmp.replace(self.settings_file)
         except Exception:
             pass
@@ -1878,6 +2672,19 @@ class HardwareMonitor:
             tmp = self.benchmarks_file.with_name(f"{self.benchmarks_file.name}.tmp")
             tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
             tmp.replace(self.benchmarks_file)
+        except Exception:
+            pass
+
+    def _save_history_locked(self) -> None:
+        try:
+            self.history_file.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "tier_10s": self._hist_10s[-_MAX_10S_POINTS:],
+                "tier_5m": self._hist_5m[-_MAX_5M_POINTS:],
+            }
+            tmp = self.history_file.with_name(f"{self.history_file.name}.tmp")
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            tmp.replace(self.history_file)
         except Exception:
             pass
 
@@ -1903,16 +2710,24 @@ class HardwareMonitor:
             with self._lock:
                 if not self._running:
                     return
-            try:
-                now = time.monotonic()
-                do_temp = (now - self._last_cpu_temp_ts) >= 4.0
-                self.sample_once(probe_temp=do_temp)
-                self._check_auto_memory_management()
-            except Exception:
-                pass
-            time.sleep(1.0)
+                enabled = self.monitoring.enabled
+                paused = self.monitoring.paused
+                interval = max(0.25, min(10.0, self.monitoring.refresh_ms / 1000.0))
+            if enabled and not paused:
+                try:
+                    now = time.monotonic()
+                    do_temp = (now - self._last_cpu_temp_ts) >= max(4.0, interval * 3.0)
+                    self.sample_once(probe_temp=do_temp)
+                    self._check_auto_memory_management()
+                except Exception:
+                    pass
+            time.sleep(interval)
 
     def _read_storage_drives(self) -> list[dict[str, Any]]:
+        """Enumerate ClipForge model/workspace volumes plus all local fixed drives."""
+        special_vols: dict[str, list[str]] = {}
+        special_paths: dict[str, str] = {}
+
         roots: list[tuple[str, Path]] = []
         try:
             from .download_center import download_center
@@ -1922,34 +2737,67 @@ class HardwareMonitor:
             pass
         roots.append(("Workspace", self.workspace_dir))
 
-        drives: list[dict[str, Any]] = []
+        ordered_probes: list[tuple[str, Path]] = []
         seen_vols: set[str] = set()
+
         for label, p in roots:
             probe = p
             while not probe.exists() and probe != probe.parent:
                 probe = probe.parent
-            vol_key = probe.drive.upper() if IS_WINDOWS and probe.drive else str(probe.anchor or probe)
-            if vol_key in seen_vols:
-                for d in drives:
-                    if d["volume"] == vol_key and label not in d["label"]:
-                        d["label"] = f"{d['label']} / {label}"
-                continue
-            seen_vols.add(vol_key)
+            vk = probe.drive.upper() if IS_WINDOWS and probe.drive else str(probe.anchor or probe)
+            special_vols.setdefault(vk, [])
+            if label not in special_vols[vk]:
+                special_vols[vk].append(label)
+            special_paths.setdefault(vk, str(p))
+            if vk not in seen_vols:
+                seen_vols.add(vk)
+                ordered_probes.append((vk, probe))
+
+        # Discover additional local fixed drives
+        if IS_WINDOWS:
+            try:
+                mask = ctypes.windll.kernel32.GetLogicalDrives()
+                for i in range(26):
+                    if mask & (1 << i):
+                        letter = f"{chr(65 + i)}:"
+                        root_s = f"{letter}\\"
+                        # DRIVE_FIXED = 3
+                        if ctypes.windll.kernel32.GetDriveTypeW(root_s) == 3 and letter not in seen_vols:
+                            seen_vols.add(letter)
+                            ordered_probes.append((letter, Path(root_s)))
+            except Exception:
+                pass
+        elif IS_LINUX:
+            try:
+                for ln in Path("/proc/mounts").read_text(encoding="utf-8", errors="ignore").splitlines():
+                    parts = ln.split()
+                    if len(parts) >= 3 and parts[0].startswith("/dev/"):
+                        mnt = parts[1].replace("\\040", " ")
+                        if mnt not in seen_vols and not mnt.startswith(("/boot", "/snap")):
+                            seen_vols.add(mnt)
+                            ordered_probes.append((mnt, Path(mnt)))
+            except Exception:
+                pass
+
+        drives: list[dict[str, Any]] = []
+        for vk, probe in ordered_probes[:12]:
             try:
                 u = shutil.disk_usage(probe)
                 used_gb = u.used / (1024.0**3)
                 free_gb = u.free / (1024.0**3)
                 total_gb = u.total / (1024.0**3)
                 pct = (used_gb / total_gb) * 100.0 if total_gb > 0 else 0.0
+                lbl = " / ".join(special_vols.get(vk) or ["Local Drive"])
                 drives.append(
                     {
-                        "label": label,
-                        "volume": vol_key,
-                        "path": str(p),
+                        "label": lbl,
+                        "volume": vk,
+                        "path": special_paths.get(vk, str(probe)),
                         "used_gb": round(used_gb, 1),
                         "free_gb": round(free_gb, 1),
                         "total_gb": round(total_gb, 1),
                         "pct": round(pct, 1),
+                        "is_clipforge_volume": vk in special_vols,
                     }
                 )
             except OSError:
@@ -1957,44 +2805,245 @@ class HardwareMonitor:
         return drives
 
     def sample_once(self, *, probe_temp: bool = False) -> None:
-        gpu, all_gpus = self._gpu_monitor.sample()
+        with self._lock:
+            pref_idx = self.settings.preferred_gpu_index
+        try:
+            gpu, all_gpus = self._gpu_monitor.sample(preferred_index=pref_idx)
+        except TypeError:
+            gpu, all_gpus = self._gpu_monitor.sample()
         cpu_pct = self._cpu_ram.read_cpu_pct()
-        ram_used, ram_total, ram_pct = self._cpu_ram.read_ram()
+        cpu_clk = self._cpu_ram.read_cpu_clock_mhz()
+        cpu_cores = self._cpu_ram.read_per_core_util()
+        cpu_pwr = self._cpu_ram.read_cpu_power_w()
+        ram_det = self._cpu_ram.read_ram_detailed()
         drives = self._read_storage_drives()
+        disk_r, disk_w = self._cpu_ram.read_disk_io_mbps()
+        net_io = self._cpu_ram.read_network_io()
 
         cpu_temp: tuple[float | None, str] | None = None
         if probe_temp:
             cpu_temp = probe_cpu_temperature()
 
+        now_wall = time.time()
+        now_mono = time.monotonic()
+
         with self._lock:
+            prev_throttle = bool(self._latest_gpu.get("thermal_throttling"))
             self._latest_gpu = _finalize_gpu_sample(gpu)
             self._detected_gpus = list(all_gpus)
             self._cpu_util_pct = cpu_pct
-            self._ram_used_gb = ram_used
-            self._ram_total_gb = ram_total
-            self._ram_pct = ram_pct
+            self._cpu_clock_mhz = cpu_clk
+            self._cpu_per_core = cpu_cores
+            self._cpu_power_w = cpu_pwr
+            self._ram_detailed = ram_det
+            self._ram_used_gb = ram_det.get("used_gb")
+            self._ram_total_gb = ram_det.get("total_gb")
+            self._ram_pct = ram_det.get("pct")
             self._storage = drives
+            self._disk_read_mbps = disk_r
+            self._disk_write_mbps = disk_w
+            self._network = net_io
             if cpu_temp is not None:
                 self._cpu_temp_c, self._cpu_temp_source = cpu_temp
-                self._last_cpu_temp_ts = time.monotonic()
-            self._last_sample_ts = time.time()
+                self._last_cpu_temp_ts = now_mono
+            self._last_sample_ts = now_wall
 
-            def _push(key: str, val: float | None) -> None:
-                arr = self._history[key]
-                arr.append(round(float(val), 1) if val is not None else None)
+            # Update session stats
+            st = self._stats
+            st["samples"] += 1
+            gu = self._latest_gpu.get("util_pct")
+            vp = self._latest_gpu.get("vram_pct")
+            gt = self._latest_gpu.get("temp_c")
+            if gu is not None:
+                st["gpu_util_sum"] += gu
+                st["gpu_util_n"] += 1
+                st["gpu_util_peak"] = gu if st["gpu_util_peak"] is None else max(st["gpu_util_peak"], gu)
+            if vp is not None:
+                st["vram_pct_sum"] += vp
+                st["vram_pct_n"] += 1
+                st["vram_pct_peak"] = vp if st["vram_pct_peak"] is None else max(st["vram_pct_peak"], vp)
+            if cpu_pct is not None:
+                st["cpu_util_sum"] += cpu_pct
+                st["cpu_util_n"] += 1
+                st["cpu_util_peak"] = cpu_pct if st["cpu_util_peak"] is None else max(st["cpu_util_peak"], cpu_pct)
+            if self._ram_pct is not None:
+                st["ram_pct_peak"] = self._ram_pct if st["ram_pct_peak"] is None else max(st["ram_pct_peak"], self._ram_pct)
+            if gt is not None:
+                st["gpu_temp_max"] = gt if st["gpu_temp_max"] is None else max(st["gpu_temp_max"], gt)
+            if self._cpu_temp_c is not None:
+                st["cpu_temp_max"] = self._cpu_temp_c if st["cpu_temp_max"] is None else max(st["cpu_temp_max"], self._cpu_temp_c)
+            if self._latest_gpu.get("thermal_throttling") and not prev_throttle:
+                st["thermal_throttle_events"] += 1
+
+            # Per-GPU utilization rolling sparkline (60 pts)
+            for idx, g_item in enumerate(all_gpus):
+                gkey = str(idx)
+                arr = self._per_gpu_history.setdefault(gkey, [])
+                u_val = g_item.get("util_pct")
+                arr.append(round(float(u_val), 1) if u_val is not None else None)
                 if len(arr) > _MAX_HISTORY_POINTS:
                     del arr[: len(arr) - _MAX_HISTORY_POINTS]
 
-            _push("gpu_util", self._latest_gpu.get("util_pct"))
-            _push("vram_pct", self._latest_gpu.get("vram_pct"))
-            _push("cpu_util", cpu_pct)
-            _push("ram_pct", ram_pct)
-            _push("gpu_temp", self._latest_gpu.get("temp_c"))
-            _push("gpu_power", self._latest_gpu.get("power_w"))
+            if self.monitoring.history_enabled:
+                def _push_legacy(key: str, val: float | None) -> None:
+                    arr = self._history[key]
+                    arr.append(round(float(val), 1) if val is not None else None)
+                    if len(arr) > _MAX_HISTORY_POINTS:
+                        del arr[: len(arr) - _MAX_HISTORY_POINTS]
+
+                _push_legacy("gpu_util", gu)
+                _push_legacy("vram_pct", vp)
+                _push_legacy("cpu_util", cpu_pct)
+                _push_legacy("ram_pct", self._ram_pct)
+                _push_legacy("gpu_temp", gt)
+                _push_legacy("gpu_power", self._latest_gpu.get("power_w"))
+
+                point: dict[str, Any] = {
+                    "ts": round(now_wall, 1),
+                    "gpu_util": gu,
+                    "vram_pct": vp,
+                    "shared_gpu_mb": self._latest_gpu.get("shared_vram_used_mb"),
+                    "cpu_util": cpu_pct,
+                    "ram_pct": self._ram_pct,
+                    "gpu_temp": gt,
+                    "cpu_temp": self._cpu_temp_c,
+                    "gpu_power": self._latest_gpu.get("power_w"),
+                    "disk_read_mbps": disk_r,
+                    "disk_write_mbps": disk_w,
+                    "net_down_mbps": net_io.get("download_mbps"),
+                    "net_up_mbps": net_io.get("upload_mbps"),
+                }
+                self._hist_1s.append(point)
+                if len(self._hist_1s) > _MAX_1S_POINTS:
+                    del self._hist_1s[: len(self._hist_1s) - _MAX_1S_POINTS]
+
+                if (now_mono - self._last_10s_rollup_ts) >= 10.0:
+                    self._last_10s_rollup_ts = now_mono
+                    self._hist_10s.append(self._aggregate_points(self._hist_1s[-10:], now_wall))
+                    if len(self._hist_10s) > _MAX_10S_POINTS:
+                        del self._hist_10s[: len(self._hist_10s) - _MAX_10S_POINTS]
+
+                if (now_mono - self._last_5m_rollup_ts) >= 300.0:
+                    self._last_5m_rollup_ts = now_mono
+                    src = self._hist_10s[-30:] if self._hist_10s else self._hist_1s[-60:]
+                    self._hist_5m.append(self._aggregate_points(src, now_wall))
+                    if len(self._hist_5m) > _MAX_5M_POINTS:
+                        del self._hist_5m[: len(self._hist_5m) - _MAX_5M_POINTS]
+
+                if (now_mono - self._last_hist_persist_ts) >= 60.0 and self._hist_10s:
+                    self._last_hist_persist_ts = now_mono
+                    self._save_history_locked()
+
+    @staticmethod
+    def _aggregate_points(points: list[dict[str, Any]], ts: float) -> dict[str, Any]:
+        out: dict[str, Any] = {"ts": round(ts, 1)}
+        for k in _HISTORY_SERIES_KEYS:
+            vals = [float(p[k]) for p in points if p.get(k) is not None]
+            out[k] = round(sum(vals) / len(vals), 1) if vals else None
+        return out
+
+    def get_history_for_range(self, range_key: str = "60s") -> dict[str, Any]:
+        """Return columnar history arrays for requested window: 60s | 5m | 15m | 1h | 24h | session."""
+        with self._lock:
+            rk = (range_key or "60s").lower()
+            if rk == "60s":
+                pts = self._hist_1s[-60:]
+            elif rk == "5m":
+                pts = self._hist_1s[-300:]
+            elif rk == "15m":
+                pts = self._hist_10s[-90:] if len(self._hist_10s) >= 2 else self._hist_1s[-300:]
+            elif rk == "1h":
+                pts = self._hist_10s[-360:] if len(self._hist_10s) >= 2 else self._hist_1s[-300:]
+            elif rk == "24h":
+                pts = self._hist_5m[-288:] if len(self._hist_5m) >= 2 else (self._hist_10s[-360:] if len(self._hist_10s) >= 2 else self._hist_1s[-300:])
+            else:
+                # session
+                pts = self._hist_10s[-360:] if len(self._hist_10s) >= 12 else self._hist_1s[-300:]
+
+            series: dict[str, list[Any]] = {"timestamps": [p.get("ts") for p in pts]}
+            for k in _HISTORY_SERIES_KEYS:
+                series[k] = [p.get(k) for p in pts]
+            return {"range": rk, "point_count": len(pts), "series": series}
+
+    def get_session_statistics(self) -> dict[str, Any]:
+        with self._lock:
+            st = self._stats
+            uptime = max(1.0, time.time() - self._session_start_ts)
+            gen_t = float(st["total_gen_time_sec"])
+            avg_spd = None
+            if self._job_benchmarks:
+                durs = [float(j["duration_sec"]) for j in self._job_benchmarks if j.get("duration_sec")]
+                if durs:
+                    avg_spd = round(sum(durs) / len(durs), 2)
+            return {
+                "session_uptime_sec": round(uptime, 1),
+                "sample_count": int(st["samples"]),
+                "avg_gpu_util_pct": round(st["gpu_util_sum"] / st["gpu_util_n"], 1) if st["gpu_util_n"] else None,
+                "peak_gpu_util_pct": st["gpu_util_peak"],
+                "avg_vram_pct": round(st["vram_pct_sum"] / st["vram_pct_n"], 1) if st["vram_pct_n"] else None,
+                "peak_vram_pct": st["vram_pct_peak"],
+                "avg_cpu_util_pct": round(st["cpu_util_sum"] / st["cpu_util_n"], 1) if st["cpu_util_n"] else None,
+                "peak_cpu_util_pct": st["cpu_util_peak"],
+                "peak_ram_pct": st["ram_pct_peak"],
+                "max_gpu_temp_c": st["gpu_temp_max"],
+                "max_cpu_temp_c": st["cpu_temp_max"],
+                "avg_generation_sec": avg_spd,
+                "total_generation_time_sec": round(gen_t, 1),
+                "total_idle_time_sec": round(max(0.0, uptime - gen_t), 1),
+                "thermal_throttle_events": int(st["thermal_throttle_events"]),
+                "oom_events": int(st["oom_events"]),
+                "backend_disconnects": int(st["backend_disconnects"]),
+                "failed_generations": int(st["failed_generations"]),
+            }
+
+    def clear_history(self) -> int:
+        with self._lock:
+            n = len(self._hist_1s) + len(self._hist_10s) + len(self._hist_5m)
+            for k in self._history:
+                self._history[k].clear()
+            self._hist_1s.clear()
+            self._hist_10s.clear()
+            self._hist_5m.clear()
+            self._per_gpu_history.clear()
+            self._save_history_locked()
+            return n
+
+    def record_stat_event(self, kind: str, duration_sec: float = 0.0) -> None:
+        with self._lock:
+            if kind == "oom":
+                self._stats["oom_events"] += 1
+            elif kind == "disconnect":
+                self._stats["backend_disconnects"] += 1
+            elif kind == "failed_gen":
+                self._stats["failed_generations"] += 1
+            elif kind == "gen_done":
+                self._stats["total_gen_time_sec"] += max(0.0, float(duration_sec))
 
     # ------------------------------------------------------------------
-    # Profiles & ComfyUI Integration
+    # Profiles, Monitoring Config & ComfyUI Integration
     # ------------------------------------------------------------------
+    def update_monitoring_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            merged = self.monitoring.to_dict()
+            for k, v in (patch or {}).items():
+                if v is not None and k in merged:
+                    merged[k] = v
+            self.monitoring = MonitoringSettings.from_dict(merged)
+            self._save_settings_locked()
+            return self.monitoring.to_dict()
+
+    def set_model_pinned(self, model_id: str, pinned: bool) -> list[str]:
+        with self._lock:
+            mid = str(model_id or "").strip()
+            if not mid:
+                return list(self.settings.pinned_models)
+            if pinned and mid not in self.settings.pinned_models:
+                self.settings.pinned_models.append(mid)
+            elif not pinned and mid in self.settings.pinned_models:
+                self.settings.pinned_models.remove(mid)
+            self._save_settings_locked()
+            return list(self.settings.pinned_models)
+
     def update_profile(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             if "profile" in patch and patch["profile"] in PERFORMANCE_PROFILES:
@@ -2018,13 +3067,28 @@ class HardwareMonitor:
             if patch.get("vram_mode") in ("auto", "highvram", "normalvram", "lowvram"):
                 self.settings.vram_mode = str(patch["vram_mode"])
             if patch.get("reserve_vram_gb") is not None:
-                self.settings.reserve_vram_gb = max(0.5, min(12.0, float(patch["reserve_vram_gb"])))
+                self.settings.reserve_vram_gb = max(0.5, min(16.0, float(patch["reserve_vram_gb"])))
             if patch.get("auto_free_after_job") is not None:
                 self.settings.auto_free_after_job = bool(patch["auto_free_after_job"])
             if patch.get("auto_free_vram_pct") is not None:
                 self.settings.auto_free_vram_pct = max(0.0, min(99.0, float(patch["auto_free_vram_pct"])))
             if patch.get("auto_free_idle_sec") is not None:
                 self.settings.auto_free_idle_sec = max(0, min(3600, int(patch["auto_free_idle_sec"])))
+            if "preferred_gpu_index" in patch:
+                val = patch["preferred_gpu_index"]
+                self.settings.preferred_gpu_index = int(val) if isinstance(val, int) and val >= 0 else None
+            if patch.get("reserved_ram_gb") is not None:
+                self.settings.reserved_ram_gb = max(1.0, min(64.0, float(patch["reserved_ram_gb"])))
+            if patch.get("max_concurrent_jobs") is not None:
+                self.settings.max_concurrent_jobs = max(1, min(4, int(patch["max_concurrent_jobs"])))
+            if patch.get("pause_queue_on_high_vram") is not None:
+                self.settings.pause_queue_on_high_vram = bool(patch["pause_queue_on_high_vram"])
+            if patch.get("enable_cpu_offload") is not None:
+                self.settings.enable_cpu_offload = bool(patch["enable_cpu_offload"])
+            if patch.get("max_cache_gb") is not None:
+                self.settings.max_cache_gb = max(2.0, min(500.0, float(patch["max_cache_gb"])))
+            if patch.get("min_free_disk_gb") is not None:
+                self.settings.min_free_disk_gb = max(2.0, min(200.0, float(patch["min_free_disk_gb"])))
 
             self._save_settings_locked()
             return self.settings.to_dict()
@@ -2035,26 +3099,32 @@ class HardwareMonitor:
             prof = self.settings.profile
             vmode = self.settings.vram_mode
             reserve = self.settings.reserve_vram_gb
+            pref_gpu = self.settings.preferred_gpu_index
             if vram_mb <= 0:
                 det_mb = self._latest_gpu.get("vram_total_mb")
                 if det_mb is not None and det_mb > 0:
                     vram_mb = int(det_mb)
 
+        args: list[str]
         if prof == "auto" or vmode == "auto":
             if vram_mb == 0 or vram_mb <= 10240:
-                return ["--lowvram", "--reserve-vram", "1.5"]
-            if vram_mb < 22000:
-                return ["--reserve-vram", "3.0"]
-            return ["--reserve-vram", "2.0"]
+                args = ["--lowvram", "--reserve-vram", "1.5"]
+            elif vram_mb < 22000:
+                args = ["--reserve-vram", "3.0"]
+            else:
+                args = ["--reserve-vram", "2.0"]
+        else:
+            args = []
+            if vmode == "lowvram":
+                args.append("--lowvram")
+            elif vmode == "highvram":
+                args.append("--highvram")
+            elif vmode == "normalvram":
+                args.append("--normalvram")
+            args.extend(["--reserve-vram", f"{reserve:.1f}"])
 
-        args: list[str] = []
-        if vmode == "lowvram":
-            args.append("--lowvram")
-        elif vmode == "highvram":
-            args.append("--highvram")
-        elif vmode == "normalvram":
-            args.append("--normalvram")
-        args.extend(["--reserve-vram", f"{reserve:.1f}"])
+        if pref_gpu is not None and pref_gpu >= 0 and len(self._detected_gpus) > 1:
+            args.extend(["--cuda-device", str(pref_gpu)])
         return args
 
     # ------------------------------------------------------------------
@@ -2210,7 +3280,7 @@ class HardwareMonitor:
                     warning = f"Fits in {total_vram_gb:.0f} GB {gpu_vendor} VRAM{backend_note}."
             elif total_vram_gb >= est_vram * 0.65:
                 status = "tight"
-                warning = f"Needs ~{est_vram:.1f} GB VRAM (you have {total_vram_gb:.1f} GB). Enable Low-VRAM Safe profile for smooth offload{backend_note}."
+                warning = f"Needs ~{est_vram:.1f} GB VRAM (you have {total_vram_gb:.1f} GB). Enable Low-Memory Mode for smooth offload{backend_note}."
             else:
                 status = "warning"
                 warning = f"Exceeds your {total_vram_gb:.1f} GB VRAM (est. {est_vram:.1f} GB required). High risk of OOM or heavy swapping{backend_note}."
@@ -2257,6 +3327,7 @@ class HardwareMonitor:
     ) -> None:
         with self._lock:
             self._last_job_finished_ts = time.monotonic()
+            self._stats["total_gen_time_sec"] += max(0.0, float(duration_sec))
             vram_used = self._latest_gpu.get("vram_used_mb")
             entry = {
                 "id": uuid.uuid4().hex[:10],
@@ -2291,7 +3362,6 @@ class HardwareMonitor:
 
     def _run_benchmark_worker(self) -> None:
         try:
-            # 1. CPU Compute Throughput (SHA-256)
             with self._lock:
                 self._bench_stage = "Benchmarking CPU compute…"
                 self._bench_pct = 20.0
@@ -2302,7 +3372,6 @@ class HardwareMonitor:
             cpu_dt = max(0.001, time.perf_counter() - t0)
             cpu_mbps = round((40 * 2.0) / cpu_dt, 1)
 
-            # 2. System RAM Bandwidth
             with self._lock:
                 self._bench_stage = "Benchmarking RAM bandwidth…"
                 self._bench_pct = 45.0
@@ -2324,7 +3393,6 @@ class HardwareMonitor:
                 del ba
                 ram_gbps = round((4 * buf_size_mb / 1024.0) / max(0.001, time.perf_counter() - t1), 2)
 
-            # 3. Storage Sequential Write / Read (48 MB temp file on workspace drive)
             with self._lock:
                 self._bench_stage = "Benchmarking storage read/write…"
                 self._bench_pct = 70.0
@@ -2355,7 +3423,6 @@ class HardwareMonitor:
                 except OSError:
                     pass
 
-            # 4. FFmpeg Video Encode FPS (vendor-appropriate hardware encoder with libx264 fallback)
             with self._lock:
                 self._bench_stage = "Benchmarking video encoder…"
                 self._bench_pct = 88.0
@@ -2400,7 +3467,6 @@ class HardwareMonitor:
                         encode_codec = codec
                         break
 
-            # Composite AI Studio Readiness Score (0..100)
             vram_mb = self._latest_gpu.get("vram_total_mb")
             vram_gb = (float(vram_mb) / 1024.0) if (vram_mb is not None and vram_mb > 0) else None
             ram_tot = float(self._ram_total_gb or 0.0)
@@ -2468,6 +3534,53 @@ class HardwareMonitor:
             return "Mid-Range (8–12GB)", "low_vram"
         return "Entry / Low-VRAM", "low_vram"
 
+    def get_detailed_hardware_state(self) -> dict[str, Any]:
+        """Rich subsystem telemetry for the Resource Manager Hardware tab."""
+        with self._lock:
+            gpus_out: list[dict[str, Any]] = []
+            for idx, g in enumerate(self._detected_gpus):
+                entry = dict(g)
+                entry["history_util"] = list(self._per_gpu_history.get(str(idx), []))
+                gpus_out.append(entry)
+            cpu_power = self._cpu_power_w
+            gpu_power = self._latest_gpu.get("power_w")
+            total_power: float | None = None
+            if gpu_power is not None and cpu_power is not None:
+                total_power = round(gpu_power + cpu_power, 1)
+            elif gpu_power is not None:
+                total_power = round(gpu_power, 1)
+            elif cpu_power is not None:
+                total_power = round(cpu_power, 1)
+
+            return {
+                "gpus": gpus_out,
+                "cpu": {
+                    "name": self._cpu_ram._cpu_name,
+                    "architecture": self._cpu_ram._architecture,
+                    "physical_cores": self._cpu_ram._physical_cores,
+                    "logical_threads": self._cpu_ram._logical_cores,
+                    "util_pct": self._cpu_util_pct,
+                    "per_core_util": list(self._cpu_per_core),
+                    "clock_mhz": self._cpu_clock_mhz,
+                    "temp_c": self._cpu_temp_c,
+                    "temp_source": self._cpu_temp_source,
+                    "power_w": cpu_power,
+                    "instruction_sets": list(self._cpu_ram._instruction_sets),
+                    "provider": self._cpu_ram.cpu_provider,
+                },
+                "memory": {
+                    **dict(self._ram_detailed),
+                    "provider": self._cpu_ram.ram_provider,
+                },
+                "storage": {
+                    "drives": list(self._storage),
+                    "read_mbps": self._disk_read_mbps,
+                    "write_mbps": self._disk_write_mbps,
+                },
+                "network": dict(self._network),
+                "reported_total_power_w": total_power,
+            }
+
     def get_snapshot(self, *, include_compatibility: bool = True) -> dict[str, Any]:
         with self._lock:
             gpu = dict(self._latest_gpu)
@@ -2483,11 +3596,25 @@ class HardwareMonitor:
                 "gpu_provider": gpu.get("provider") or "None",
                 "gpu_available": bool(gpu.get("available")),
                 "gpu_driver": gpu.get("driver_version") or "",
+                "gpu_architecture": gpu.get("architecture") or "",
                 "gpu_unified_memory": bool(gpu.get("unified_memory")),
                 "vram_total_gb": vram_total_gb,
-                "gpus": list(self._detected_gpus),
+                "gpus": [
+                    {
+                        "vendor": g.get("vendor") or "",
+                        "name": g.get("name") or "",
+                        "provider": g.get("provider") or "",
+                        "driver_version": g.get("driver_version") or "",
+                        "vram_total_mb": g.get("vram_total_mb"),
+                        "is_discrete": bool(g.get("is_discrete")),
+                        "unified_memory": bool(g.get("unified_memory")),
+                        "is_primary": bool(g.get("is_primary")),
+                    }
+                    for g in self._detected_gpus
+                ],
                 "cpu_name": self._cpu_ram._cpu_name,
                 "cpu_threads": self._cpu_ram._logical_cores,
+                "cpu_physical_cores": self._cpu_ram._physical_cores,
                 "cpu_provider": self._cpu_ram.cpu_provider,
                 "ram_total_gb": self._ram_total_gb,
                 "ram_provider": self._cpu_ram.ram_provider,
@@ -2502,14 +3629,22 @@ class HardwareMonitor:
                 "vram_used_mb": vram_used_mb,
                 "vram_total_mb": vram_total_mb,
                 "vram_pct": gpu.get("vram_pct"),
+                "shared_vram_used_mb": gpu.get("shared_vram_used_mb"),
+                "gpu_core_clock_mhz": gpu.get("core_clock_mhz"),
+                "gpu_mem_clock_mhz": gpu.get("mem_clock_mhz"),
                 "gpu_temp_c": gpu.get("temp_c"),
+                "gpu_hotspot_temp_c": gpu.get("hotspot_temp_c"),
                 "gpu_power_w": gpu.get("power_w"),
                 "gpu_power_limit_w": gpu.get("power_limit_w"),
                 "gpu_fan_pct": gpu.get("fan_pct"),
+                "gpu_fan_rpm": gpu.get("fan_rpm"),
+                "gpu_thermal_throttling": gpu.get("thermal_throttling"),
                 "gpu_vendor": gpu.get("vendor") or "",
                 "gpu_provider": gpu.get("provider") or "None",
                 "gpu_unavailable_notes": dict(gpu.get("unavailable_notes") or {}),
                 "cpu_util_pct": self._cpu_util_pct,
+                "cpu_clock_mhz": self._cpu_clock_mhz,
+                "cpu_power_w": self._cpu_power_w,
                 "cpu_provider": self._cpu_ram.cpu_provider,
                 "cpu_temp_c": self._cpu_temp_c,
                 "cpu_temp_source": self._cpu_temp_source,
@@ -2517,11 +3652,16 @@ class HardwareMonitor:
                 "ram_total_gb": self._ram_total_gb,
                 "ram_pct": self._ram_pct,
                 "ram_provider": self._cpu_ram.ram_provider,
+                "disk_read_mbps": self._disk_read_mbps,
+                "disk_write_mbps": self._disk_write_mbps,
+                "net_down_mbps": self._network.get("download_mbps"),
+                "net_up_mbps": self._network.get("upload_mbps"),
                 "storage": list(self._storage),
                 "timestamp": self._last_sample_ts,
             }
             history = {k: list(v) for k, v in self._history.items()}
             settings_d = self.settings.to_dict()
+            monitoring_d = self.monitoring.to_dict()
             mem_mgmt = {
                 "free_count": self._free_count,
                 "last_free": dict(self._last_free_result) if self._last_free_result else None,
@@ -2543,6 +3683,7 @@ class HardwareMonitor:
             "readings": readings,
             "history": history,
             "settings": settings_d,
+            "monitoring": monitoring_d,
             "profiles": list(PERFORMANCE_PROFILES.values()),
             "memory_mgmt": mem_mgmt,
             "benchmarks": bench,

@@ -67,134 +67,43 @@
           <div id="hardwareHoverBody"></div>
         </div>
 
-        <div id="hardwareDetailPanel" class="downloads-popover hw-detail-panel hidden" role="dialog" aria-label="Live hardware monitor">
-          <div class="downloads-detail-header">
+        <div id="hardwareDetailPanel" class="downloads-popover rm-panel rm-mode-floating hidden" role="dialog" aria-label="ClipForge Resource Manager">
+          <div class="rm-header">
             <div class="downloads-detail-title-wrap">
-              <span class="downloads-detail-title">🖥 Live Hardware Monitor</span>
-              <span id="hwTierBadge" class="downloads-status-pill active">Detecting…</span>
+              <span class="downloads-detail-title">Resource Manager</span>
+              <span id="hwTierBadge" class="downloads-status-pill active">System operational</span>
+              <span id="rmRefreshBadge" class="downloads-footer-ready">Refresh: 1s</span>
             </div>
             <div class="downloads-detail-header-actions">
-              <button id="btnHwFreeVramTop" class="btn btn-secondary btn-xs" type="button" title="Unload cached ComfyUI models & free VRAM">🧹 Free VRAM</button>
-              <button id="btnCloseHardwareDetail" class="btn btn-ghost btn-xs" type="button" title="Close">✕</button>
+              <div class="downloads-chip-row" id="rmModeRow">
+                <button type="button" class="btn btn-ghost btn-xs active-chip" data-rmmode="floating" title="Floating resizable overlay">❐</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-rmmode="docked" title="Docked right sidebar">◧</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-rmmode="expanded" title="Expanded dashboard">⛶</button>
+              </div>
+              <button id="btnRmPause" class="btn btn-ghost btn-xs" type="button" title="Pause / resume monitoring">⏸</button>
+              <button id="btnRmSettings" class="btn btn-ghost btn-xs" type="button" title="Monitoring settings">⚙</button>
+              <button id="btnCloseHardwareDetail" class="btn btn-ghost btn-xs" type="button" title="Close (Esc)">✕</button>
             </div>
           </div>
 
-          <div class="downloads-tabs hw-tabs" role="tablist">
-            <button id="hwTabLive" class="downloads-tab-btn active" type="button" data-hwtab="live">📊 Live</button>
-            <button id="hwTabCompat" class="downloads-tab-btn" type="button" data-hwtab="compat">Models</button>
-            <button id="hwTabBench" class="downloads-tab-btn" type="button" data-hwtab="bench">⚡ Bench</button>
-            <button id="hwTabProfiles" class="downloads-tab-btn" type="button" data-hwtab="profiles">⚙ Profiles</button>
+          <div id="rmSettingsDrawer" class="rm-settings-drawer hidden"></div>
+
+          <div class="rm-shell">
+            <nav class="rm-nav" id="rmNavRail" role="tablist">
+              <button type="button" class="rm-nav-btn active" data-rmtab="overview">Overview</button>
+              <button type="button" class="rm-nav-btn" data-rmtab="hardware">Hardware</button>
+              <button type="button" class="rm-nav-btn" data-rmtab="models">AI Models</button>
+              <button type="button" class="rm-nav-btn" data-rmtab="processes">Processes</button>
+              <button type="button" class="rm-nav-btn" data-rmtab="compatibility">Compatibility</button>
+              <button type="button" class="rm-nav-btn" data-rmtab="performance">Performance</button>
+              <button type="button" class="rm-nav-btn" data-rmtab="diagnostics">History &amp; Diagnostics</button>
+            </nav>
+            <div id="rmTabContent" class="rm-content"></div>
           </div>
 
-          <div id="hwPaneLive" class="downloads-pane">
-            <div id="hwSpecsBanner" class="downloads-settings-group"></div>
-            <div id="hwMetricsGrid" class="downloads-metrics-grid"></div>
-            <div class="downloads-settings-group">
-              <div class="downloads-settings-row">
-                <span class="downloads-settings-title">Live 60s History</span>
-                <span class="hw-spark-legend">
-                  <span style="color:#22d3ee">● GPU</span>
-                  <span style="color:#a855f7">● VRAM</span>
-                  <span style="color:#fbbf24">● CPU</span>
-                  <span style="color:#34d399">● RAM</span>
-                </span>
-              </div>
-              <svg id="hwSparkSvg" class="hw-spark-svg" viewBox="0 0 420 72" preserveAspectRatio="none"></svg>
-            </div>
-          </div>
-
-          <div id="hwPaneCompat" class="downloads-pane hidden">
-            <div class="downloads-settings-row">
-              <span id="hwCompatSummary" class="downloads-footer-ready"></span>
-              <div class="downloads-chip-row" id="hwCompatFilterRow">
-                <button type="button" class="btn btn-ghost btn-xs active-chip" data-cfilt="all">All</button>
-                <button type="button" class="btn btn-ghost btn-xs" data-cfilt="warn">Warnings</button>
-                <button type="button" class="btn btn-ghost btn-xs" data-cfilt="video">Video</button>
-                <button type="button" class="btn btn-ghost btn-xs" data-cfilt="image">Image</button>
-              </div>
-            </div>
-            <div id="hwCompatList" class="downloads-items-list"></div>
-          </div>
-
-          <div id="hwPaneBench" class="downloads-pane hidden">
-            <div class="downloads-settings-group">
-              <div class="downloads-settings-row">
-                <span class="downloads-settings-title">System Performance Benchmark</span>
-                <div class="downloads-chip-row">
-                  <button id="btnRunHwBench" class="btn btn-primary btn-xs" type="button">⚡ Run Benchmark</button>
-                  <button id="btnClearHwBench" class="btn btn-ghost btn-xs hidden" type="button">Clear</button>
-                </div>
-              </div>
-              <div id="hwBenchSummary"></div>
-            </div>
-            <div class="downloads-settings-title">Recent Real AI Generation Benchmarks</div>
-            <div id="hwJobBenchList" class="downloads-items-list"></div>
-          </div>
-
-          <div id="hwPaneProfiles" class="downloads-pane hidden">
-            <div class="downloads-settings-group">
-              <div class="downloads-settings-row">
-                <span class="downloads-settings-title">Performance Profile</span>
-                <span id="hwRecProfileText" class="downloads-footer-ready"></span>
-              </div>
-              <div class="downloads-chip-row" id="hwProfileChipRow">
-                <button type="button" class="btn btn-ghost btn-xs" data-prof="auto">Auto</button>
-                <button type="button" class="btn btn-ghost btn-xs" data-prof="max_performance">Max Perf</button>
-                <button type="button" class="btn btn-ghost btn-xs" data-prof="balanced">Balanced</button>
-                <button type="button" class="btn btn-ghost btn-xs" data-prof="eco_quiet">Eco / Quiet</button>
-                <button type="button" class="btn btn-ghost btn-xs" data-prof="low_vram">Low-VRAM</button>
-              </div>
-              <div id="hwProfileDesc" class="downloads-item-sub"></div>
-            </div>
-
-            <div class="downloads-settings-group downloads-checks">
-              <div class="downloads-settings-row">
-                <span class="downloads-settings-title">Automatic Memory Management</span>
-                <button id="btnHwFreeVramProf" class="btn btn-secondary btn-xs" type="button">🧹 Free VRAM</button>
-              </div>
-              <div id="hwLastFreeText" class="downloads-item-sub"></div>
-              <label><input id="chkHwAutoFreeJob" type="checkbox" /> <span>Auto-unload models after every generation job</span></label>
-              <div class="downloads-settings-row">
-                <span class="downloads-item-sub">Auto-free VRAM threshold</span>
-                <div class="downloads-chip-row" id="hwAutoFreeThreshRow">
-                  <button type="button" class="btn btn-ghost btn-xs" data-thresh="0">Off</button>
-                  <button type="button" class="btn btn-ghost btn-xs" data-thresh="80">80%</button>
-                  <button type="button" class="btn btn-ghost btn-xs" data-thresh="88">88%</button>
-                  <button type="button" class="btn btn-ghost btn-xs" data-thresh="92">92%</button>
-                </div>
-              </div>
-              <div class="downloads-settings-row">
-                <span class="downloads-item-sub">Auto-free idle timeout</span>
-                <div class="downloads-chip-row" id="hwAutoFreeIdleRow">
-                  <button type="button" class="btn btn-ghost btn-xs" data-idle="0">Off</button>
-                  <button type="button" class="btn btn-ghost btn-xs" data-idle="60">60s</button>
-                  <button type="button" class="btn btn-ghost btn-xs" data-idle="180">3m</button>
-                  <button type="button" class="btn btn-ghost btn-xs" data-idle="300">5m</button>
-                </div>
-              </div>
-            </div>
-
-            <div class="downloads-settings-group">
-              <div class="downloads-settings-title">ComfyUI Engine VRAM Mode (next start)</div>
-              <div class="downloads-settings-row">
-                <span class="downloads-item-sub">VRAM Mode</span>
-                <div class="downloads-chip-row" id="hwVramModeRow">
-                  <button type="button" class="btn btn-ghost btn-xs" data-vmode="auto">Auto</button>
-                  <button type="button" class="btn btn-ghost btn-xs" data-vmode="highvram">High</button>
-                  <button type="button" class="btn btn-ghost btn-xs" data-vmode="normalvram">Normal</button>
-                  <button type="button" class="btn btn-ghost btn-xs" data-vmode="lowvram">Low</button>
-                </div>
-              </div>
-              <div class="downloads-settings-row">
-                <span class="downloads-item-sub">Reserve VRAM</span>
-                <div class="downloads-chip-row" id="hwReserveRow">
-                  <button type="button" class="btn btn-ghost btn-xs" data-res="1">1.0G</button>
-                  <button type="button" class="btn btn-ghost btn-xs" data-res="1.5">1.5G</button>
-                  <button type="button" class="btn btn-ghost btn-xs" data-res="2">2.0G</button>
-                  <button type="button" class="btn btn-ghost btn-xs" data-res="3">3.0G</button>
-                </div>
-              </div>
-            </div>
+          <div class="rm-footer">
+            <span id="rmFooterLeft" class="downloads-footer-ready">Local system · Monitoring active</span>
+            <span id="rmFooterRight" class="downloads-footer-ready">ComfyUI</span>
           </div>
         </div>
       </div>

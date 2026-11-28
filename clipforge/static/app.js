@@ -105,36 +105,16 @@ const el = {
   hardwareHoverBody: document.getElementById("hardwareHoverBody"),
   hardwareDetailPanel: document.getElementById("hardwareDetailPanel"),
   hwTierBadge: document.getElementById("hwTierBadge"),
-  btnHwFreeVramTop: document.getElementById("btnHwFreeVramTop"),
+  rmRefreshBadge: document.getElementById("rmRefreshBadge"),
+  rmModeRow: document.getElementById("rmModeRow"),
+  btnRmPause: document.getElementById("btnRmPause"),
+  btnRmSettings: document.getElementById("btnRmSettings"),
   btnCloseHardwareDetail: document.getElementById("btnCloseHardwareDetail"),
-  hwTabLive: document.getElementById("hwTabLive"),
-  hwTabCompat: document.getElementById("hwTabCompat"),
-  hwTabBench: document.getElementById("hwTabBench"),
-  hwTabProfiles: document.getElementById("hwTabProfiles"),
-  hwPaneLive: document.getElementById("hwPaneLive"),
-  hwPaneCompat: document.getElementById("hwPaneCompat"),
-  hwPaneBench: document.getElementById("hwPaneBench"),
-  hwPaneProfiles: document.getElementById("hwPaneProfiles"),
-  hwSpecsBanner: document.getElementById("hwSpecsBanner"),
-  hwMetricsGrid: document.getElementById("hwMetricsGrid"),
-  hwSparkSvg: document.getElementById("hwSparkSvg"),
-  hwCompatSummary: document.getElementById("hwCompatSummary"),
-  hwCompatFilterRow: document.getElementById("hwCompatFilterRow"),
-  hwCompatList: document.getElementById("hwCompatList"),
-  btnRunHwBench: document.getElementById("btnRunHwBench"),
-  btnClearHwBench: document.getElementById("btnClearHwBench"),
-  hwBenchSummary: document.getElementById("hwBenchSummary"),
-  hwJobBenchList: document.getElementById("hwJobBenchList"),
-  hwRecProfileText: document.getElementById("hwRecProfileText"),
-  hwProfileChipRow: document.getElementById("hwProfileChipRow"),
-  hwProfileDesc: document.getElementById("hwProfileDesc"),
-  btnHwFreeVramProf: document.getElementById("btnHwFreeVramProf"),
-  hwLastFreeText: document.getElementById("hwLastFreeText"),
-  chkHwAutoFreeJob: document.getElementById("chkHwAutoFreeJob"),
-  hwAutoFreeThreshRow: document.getElementById("hwAutoFreeThreshRow"),
-  hwAutoFreeIdleRow: document.getElementById("hwAutoFreeIdleRow"),
-  hwVramModeRow: document.getElementById("hwVramModeRow"),
-  hwReserveRow: document.getElementById("hwReserveRow"),
+  rmSettingsDrawer: document.getElementById("rmSettingsDrawer"),
+  rmNavRail: document.getElementById("rmNavRail"),
+  rmTabContent: document.getElementById("rmTabContent"),
+  rmFooterLeft: document.getElementById("rmFooterLeft"),
+  rmFooterRight: document.getElementById("rmFooterRight"),
   importPathInput: document.getElementById("importPathInput"),
   btnImportPath: document.getElementById("btnImportPath"),
   fileUploadInput: document.getElementById("fileUploadInput"),
@@ -5575,13 +5555,21 @@ document.addEventListener("keydown", (ev) => {
 });
 
 // ---------------------------------------------------------------------------
-// Top-Right Live Hardware Monitor + Sparklines + Compatibility + Benchmarks + Profiles
+// ClipForge 7-Tab, 3-Mode Resource Manager + Header Settings Gear
 // ---------------------------------------------------------------------------
 const hwUiState = {
   detailOpen: false,
   hovering: false,
-  activeTab: "live",
-  compatFilter: "all",
+  activeTab: "overview",
+  displayMode: "floating",
+  showSettings: false,
+  graphRange: "60s",
+  visibleLines: { gpu: true, vram: true, cpu: true, ram: true, temp: false, power: false },
+  compatModel: "wan22_i2v",
+  compatRes: "1024x1024",
+  compatBatch: 1,
+  compatOffload: false,
+  compatEval: null,
   lastData: null,
   pollTimer: null,
 };
@@ -5599,24 +5587,47 @@ function hwColorForPct(pct) {
   return "#10b981";
 }
 
-function hwColorForTemp(temp) {
-  const n = hwNum(temp);
-  if (n === null) return "#94a3b8";
-  if (n >= 85) return "#ef4444";
-  if (n >= 74) return "#f59e0b";
-  return "#10b981";
+function rmFmtTemp(c, unit) {
+  const n = hwNum(c);
+  if (n === null) return "Unavailable";
+  return unit === "F" ? `${Math.round((n * 9) / 5 + 32)}°F` : `${Math.round(n)}°C`;
+}
+
+function rmFmtMemGb(gb, unit) {
+  const n = hwNum(gb);
+  if (n === null) return "Unavailable";
+  if (unit === "MB") return `${Math.round(n * 1024)} MB`;
+  if (unit === "GiB") return `${n.toFixed(1)} GiB`;
+  return `${n.toFixed(1)} GB`;
+}
+
+function rmEl(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
 }
 
 function setHardwareTab(tabName) {
   hwUiState.activeTab = tabName;
-  for (const [k, btn, pane] of [
-    ["live", el.hwTabLive, el.hwPaneLive],
-    ["compat", el.hwTabCompat, el.hwPaneCompat],
-    ["bench", el.hwTabBench, el.hwPaneBench],
-    ["profiles", el.hwTabProfiles, el.hwPaneProfiles],
-  ]) {
-    if (btn) btn.classList.toggle("active", k === tabName);
-    if (pane) pane.classList.toggle("hidden", k !== tabName);
+  if (el.rmNavRail) {
+    el.rmNavRail.querySelectorAll(".rm-nav-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.rmtab === tabName);
+    });
+  }
+  if (hwUiState.lastData) renderResourceManagerBody(hwUiState.lastData);
+}
+
+function setRmDisplayMode(mode) {
+  hwUiState.displayMode = mode;
+  if (el.hardwareDetailPanel) {
+    el.hardwareDetailPanel.classList.remove("rm-mode-floating", "rm-mode-docked", "rm-mode-expanded");
+    el.hardwareDetailPanel.classList.add(`rm-mode-${mode}`);
+  }
+  if (el.rmModeRow) {
+    el.rmModeRow.querySelectorAll("button[data-rmmode]").forEach((b) => {
+      b.classList.toggle("active-chip", b.dataset.rmmode === mode);
+    });
   }
 }
 
@@ -5640,9 +5651,16 @@ function setHardwareDetailOpen(open) {
 
 async function pollHardwareLive() {
   try {
-    const hw = await apiCall("/api/hardware/live");
+    const hw = await apiCall(`/api/resources/snapshot?range=${encodeURIComponent(hwUiState.graphRange)}`);
     renderHardwareMonitor(hw, false);
-    const delay = hwUiState.detailOpen || hw.benchmarks?.running ? 1000 : 2500;
+    const mon = hw.monitoring || {};
+    const baseMs = Math.max(250, Math.min(10000, Number(mon.refresh_ms || 1000)));
+    const delay =
+      hwUiState.detailOpen || hw.benchmarks?.running
+        ? baseMs
+        : mon.reduce_when_closed !== false
+          ? Math.max(2500, baseMs)
+          : baseMs;
     clearTimeout(hwUiState.pollTimer);
     hwUiState.pollTimer = setTimeout(pollHardwareLive, delay);
   } catch (_) {
@@ -5651,38 +5669,38 @@ async function pollHardwareLive() {
   }
 }
 
-function renderHwSparklines(history) {
-  if (!el.hwSparkSvg || !history) return;
+function buildMultiSeriesSvg(seriesPairs, height = 110) {
   const ns = "http://www.w3.org/2000/svg";
-  el.hwSparkSvg.innerHTML = "";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "hw-spark-svg");
+  svg.style.height = `${height}px`;
+  svg.setAttribute("viewBox", `0 0 460 ${height}`);
+  svg.setAttribute("preserveAspectRatio", "none");
+
   for (const frac of [0.25, 0.5, 0.75]) {
     const ln = document.createElementNS(ns, "line");
-    const y = 72 - 72 * frac;
+    const y = height - height * frac;
     ln.setAttribute("x1", "0");
-    ln.setAttribute("x2", "420");
+    ln.setAttribute("x2", "460");
     ln.setAttribute("y1", y.toFixed(1));
     ln.setAttribute("y2", y.toFixed(1));
     ln.setAttribute("stroke", "rgba(70,84,112,0.35)");
     ln.setAttribute("stroke-width", "1");
-    el.hwSparkSvg.appendChild(ln);
+    svg.appendChild(ln);
   }
-  const series = [
-    [history.gpu_util || [], "#22d3ee"],
-    [history.vram_pct || [], "#a855f7"],
-    [history.cpu_util || [], "#fbbf24"],
-    [history.ram_pct || [], "#34d399"],
-  ];
-  for (const [vals, col] of series) {
-    if (vals.length < 2) continue;
+
+  for (const [vals, col, maxScale] of seriesPairs) {
+    if (!Array.isArray(vals) || vals.length < 2) continue;
+    const denom = Math.max(1, Number(maxScale || 100));
     let seg = [];
     const flush = () => {
       if (seg.length >= 2) {
         const pl = document.createElementNS(ns, "polyline");
         pl.setAttribute("fill", "none");
         pl.setAttribute("stroke", col);
-        pl.setAttribute("stroke-width", "1.7");
+        pl.setAttribute("stroke-width", "1.75");
         pl.setAttribute("points", seg.join(" "));
-        el.hwSparkSvg.appendChild(pl);
+        svg.appendChild(pl);
       }
       seg = [];
     };
@@ -5692,50 +5710,484 @@ function renderHwSparklines(history) {
         flush();
         return;
       }
-      const x = (i / Math.max(1, vals.length - 1)) * 412 + 4;
-      const y = 68 - (Math.max(0, Math.min(100, v)) / 100) * 62;
+      const x = (i / Math.max(1, vals.length - 1)) * 452 + 4;
+      const y = height - 4 - (Math.max(0, Math.min(denom, v)) / denom) * (height - 10);
       seg.push(`${x.toFixed(1)},${y.toFixed(1)}`);
     });
     flush();
   }
+  return svg;
+}
+
+async function postHwAction(path, body = {}) {
+  try {
+    const res = await apiCall(path, "POST", body);
+    if (res.result?.message) showToast(res.result.message, res.result.ok === false ? "warning" : "info");
+    if (res.hardware) renderHardwareMonitor(res.hardware, false);
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+function renderSettingsDrawer(hw) {
+  if (!el.rmSettingsDrawer) return;
+  el.rmSettingsDrawer.classList.toggle("hidden", !hwUiState.showSettings);
+  if (!hwUiState.showSettings) return;
+  const m = hw.monitoring || {};
+  el.rmSettingsDrawer.innerHTML = "";
+
+  const r1 = rmEl("div", "downloads-settings-row");
+  r1.append(rmEl("span", "rm-card-title", "⚙ Monitoring Settings"));
+  const closeBtn = rmEl("button", "btn btn-ghost btn-xs", "Done");
+  closeBtn.type = "button";
+  closeBtn.addEventListener("click", () => {
+    hwUiState.showSettings = false;
+    renderSettingsDrawer(hw);
+  });
+  r1.append(closeBtn);
+  el.rmSettingsDrawer.append(r1);
+
+  const chipGroup = (label, opts, current, key) => {
+    const row = rmEl("div", "downloads-settings-row");
+    row.append(rmEl("span", "downloads-item-sub", label));
+    const chips = rmEl("div", "downloads-chip-row");
+    for (const [val, txt] of opts) {
+      const b = rmEl("button", `btn btn-ghost btn-xs ${current === val ? "active-chip" : ""}`, txt);
+      b.type = "button";
+      b.addEventListener("click", () => postHwAction("/api/resources/settings", { [key]: val }));
+      chips.append(b);
+    }
+    row.append(chips);
+    return row;
+  };
+
+  el.rmSettingsDrawer.append(
+    chipGroup("Refresh interval", [[250, "250ms"], [500, "500ms"], [1000, "1s"], [2000, "2s"], [5000, "5s"], [10000, "10s"]], Number(m.refresh_ms || 1000), "refresh_ms"),
+    chipGroup("Toolbar ring metric", [["gpu", "GPU"], ["vram", "VRAM"], ["cpu", "CPU"], ["ram", "RAM"], ["pressure", "Pressure"]], m.ring_metric || "gpu", "ring_metric"),
+    chipGroup("Temperature unit", [["C", "°C"], ["F", "°F"]], m.temp_unit || "C", "temp_unit"),
+    chipGroup("Memory display unit", [["GB", "GB"], ["GiB", "GiB"], ["MB", "MB"]], m.mem_unit || "GB", "mem_unit"),
+    chipGroup("VRAM warning threshold", [[80, "80%"], [88, "88%"], [92, "92%"], [95, "95%"]], Math.round(Number(m.warn_vram_pct || 88)), "warn_vram_pct"),
+  );
+}
+
+function renderResourceManagerBody(hw) {
+  if (!el.rmTabContent || !hw) return;
+  const r = hw.readings || {};
+  const s = hw.specs || {};
+  const mon = hw.monitoring || {};
+  const det = hw.detailed_hardware || {};
+  const ai = hw.ai_summary || {};
+  const health = hw.health || {};
+  const tab = hwUiState.activeTab;
+
+  el.rmTabContent.innerHTML = "";
+  const tu = mon.temp_unit || "C";
+  const mu = mon.mem_unit || "GB";
+
+  if (tab === "overview") {
+    const grid = rmEl("div", "rm-summary-grid");
+    const drv = (r.storage || [])[0];
+    const totP = hwNum(det.reported_total_power_w) ?? hwNum(r.gpu_power_w);
+    const cards = [
+      ["GPU", hwNum(r.gpu_util_pct) !== null ? `${Math.round(r.gpu_util_pct)}%` : "Unavailable", `${rmFmtTemp(r.gpu_temp_c, tu)} · ${hwNum(r.gpu_power_w) !== null ? `${Math.round(r.gpu_power_w)} W` : "Power N/A"}`, hwNum(r.gpu_util_pct), hwColorForPct(r.gpu_util_pct)],
+      ["VRAM", hwNum(r.vram_used_gb) !== null && hwNum(r.vram_total_gb) !== null ? `${rmFmtMemGb(r.vram_used_gb, mu)} / ${rmFmtMemGb(r.vram_total_gb, mu)}` : "Unavailable", hwNum(r.vram_total_gb) !== null && hwNum(r.vram_used_gb) !== null ? `${rmFmtMemGb(Math.max(0, r.vram_total_gb - r.vram_used_gb), mu)} remaining` : "No VRAM", hwNum(r.vram_pct), hwColorForPct(r.vram_pct)],
+      ["CPU", hwNum(r.cpu_util_pct) !== null ? `${Math.round(r.cpu_util_pct)}%` : "Unavailable", `${rmFmtTemp(r.cpu_temp_c, tu)} · ${hwNum(r.cpu_clock_mhz) !== null ? `${(r.cpu_clock_mhz / 1000).toFixed(2)} GHz` : `${s.cpu_threads || 0}T`}`, hwNum(r.cpu_util_pct), hwColorForPct(r.cpu_util_pct)],
+      ["RAM", hwNum(r.ram_used_gb) !== null && hwNum(r.ram_total_gb) !== null ? `${rmFmtMemGb(r.ram_used_gb, mu)} / ${rmFmtMemGb(r.ram_total_gb, mu)}` : "Unavailable", hwNum(r.ram_total_gb) !== null && hwNum(r.ram_used_gb) !== null ? `${rmFmtMemGb(Math.max(0, r.ram_total_gb - r.ram_used_gb), mu)} available` : "Unavailable", hwNum(r.ram_pct), hwColorForPct(r.ram_pct)],
+      [drv ? `STORAGE (${drv.volume})` : "STORAGE", drv ? `${Math.round(drv.pct)}%` : "Unavailable", drv ? `${Math.round(drv.free_gb)} GB free of ${Math.round(drv.total_gb)} GB` : "No volume", drv ? hwNum(drv.pct) : null, hwColorForPct(drv ? drv.pct : null)],
+      ["POWER", totP !== null ? `${Math.round(totP)} W` : "Unavailable", hwNum(r.cpu_power_w) !== null ? "Reported CPU + GPU" : "Reported GPU power", totP !== null ? (totP / Math.max(100, hwNum(r.gpu_power_limit_w) || 450)) * 100 : null, totP !== null ? "#a855f7" : "#94a3b8"],
+    ];
+    for (const [lbl, val, sub, pct, col] of cards) {
+      const c = rmEl("div", "rm-card");
+      c.append(rmEl("div", "rm-kv-label", lbl));
+      const v = rmEl("div", "downloads-metric-val", val);
+      v.style.color = col;
+      v.style.fontSize = "15px";
+      c.append(v, rmEl("div", "downloads-item-sub", sub));
+      const bar = rmEl("div", "hw-mini-bar");
+      const bf = rmEl("div", "hw-mini-bar-fill");
+      bf.style.width = `${pct !== null ? Math.max(0, Math.min(100, pct)) : 0}%`;
+      bf.style.background = col;
+      bar.append(bf);
+      c.append(bar);
+      grid.append(c);
+    }
+    el.rmTabContent.append(grid);
+
+    const gCard = rmEl("div", "rm-card");
+    const gHead = rmEl("div", "downloads-settings-row");
+    gHead.append(rmEl("span", "rm-card-title", "Live Utilization & Telemetry"));
+    const ranges = rmEl("div", "downloads-chip-row");
+    for (const rk of ["60s", "5m", "15m", "1h", "session"]) {
+      const b = rmEl("button", `btn btn-ghost btn-xs ${hwUiState.graphRange === rk ? "active-chip" : ""}`, rk);
+      b.type = "button";
+      b.addEventListener("click", () => {
+        hwUiState.graphRange = rk;
+        pollHardwareLive();
+      });
+      ranges.append(b);
+    }
+    gHead.append(ranges);
+    gCard.append(gHead);
+
+    const ser = hw.history_window?.series || hw.history || {};
+    const legRow = rmEl("div", "downloads-chip-row");
+    const seriesDefs = [
+      ["gpu", "GPU", ser.gpu_util || [], "#22d3ee", 100],
+      ["vram", "VRAM", ser.vram_pct || [], "#a855f7", 100],
+      ["cpu", "CPU", ser.cpu_util || [], "#fbbf24", 100],
+      ["ram", "RAM", ser.ram_pct || [], "#34d399", 100],
+      ["temp", "GPU Temp", ser.gpu_temp || [], "#ef4444", 100],
+      ["power", "Power", ser.gpu_power || [], "#818cf8", hwNum(r.gpu_power_limit_w) || 450],
+    ];
+    const activePairs = [];
+    for (const [k, lbl, vals, col, maxS] of seriesDefs) {
+      const on = Boolean(hwUiState.visibleLines[k]);
+      const b = rmEl("button", `btn btn-ghost btn-xs ${on ? "active-chip" : ""}`, `${on ? "●" : "○"} ${lbl}`);
+      b.type = "button";
+      b.style.color = on ? col : "#94a3b8";
+      b.addEventListener("click", () => {
+        hwUiState.visibleLines[k] = !hwUiState.visibleLines[k];
+        renderResourceManagerBody(hw);
+      });
+      legRow.append(b);
+      if (on) activePairs.push([vals, col, maxS]);
+    }
+    gCard.append(legRow, buildMultiSeriesSvg(activePairs, 125));
+    el.rmTabContent.append(gCard);
+
+    const aiCard = rmEl("div", "rm-card");
+    aiCard.append(rmEl("div", "rm-card-title", "AI Generation Summary"));
+    const kvs = rmEl("div", "rm-kv-grid");
+    for (const [k, v] of [
+      ["Loaded Models", String(ai.loaded_models ?? 0)],
+      ["Jobs", `${ai.active_jobs ?? 0} active · ${ai.queued_jobs ?? 0} queued`],
+      ["Active Backend", ai.active_backend || "CPU Fallback"],
+      ["Profile", ai.profile || "auto"],
+      ["Selected GPU", ai.selected_gpu || s.gpu_name || "None"],
+      ["Model VRAM", rmFmtMemGb(ai.total_model_vram_gb ?? 0, mu)],
+      ["Available VRAM", rmFmtMemGb(ai.available_gen_vram_gb, mu)],
+      ["ComfyUI", ai.comfyui_online ? "Online" : "Offline"],
+    ]) {
+      const cell = rmEl("div");
+      cell.append(rmEl("div", "rm-kv-label", k), rmEl("div", "rm-kv-val", v));
+      kvs.append(cell);
+    }
+    aiCard.append(kvs);
+    el.rmTabContent.append(aiCard);
+
+    for (const w of health.warnings || []) {
+      const wb = rmEl("div", `downloads-alert-banner ${w.severity === "critical" ? "danger" : "warn"}`);
+      wb.append(rmEl("span", "", `⚠ ${w.title}: ${w.detail}`));
+      if (w.action_label) {
+        const ab = rmEl("button", "btn btn-secondary btn-xs", w.action_label);
+        ab.type = "button";
+        ab.addEventListener("click", () => {
+          if (w.action_id === "unload_inactive") postHwAction("/api/resources/models/unload-inactive");
+          else if (w.action_id === "switch_eco") postHwAction("/api/hardware/profile", { profile: "eco_quiet" });
+          else if (w.action_id === "clean_temp") postHwAction("/api/resources/storage/clean-temp");
+          else if (w.action_id === "open_compat") setHardwareTab("compatibility");
+        });
+        wb.append(ab);
+      }
+      el.rmTabContent.append(wb);
+    }
+
+    const qa = rmEl("div", "rm-card");
+    qa.append(rmEl("div", "rm-card-title", "Quick Actions"));
+    const qRow = rmEl("div", "downloads-chip-row");
+    for (const [lbl, fn] of [
+      ["🧹 Unload Inactive Models", () => postHwAction("/api/resources/models/unload-inactive")],
+      ["♻ Release Cache", () => postHwAction("/api/hardware/free-memory")],
+      ["📋 Processes", () => setHardwareTab("processes")],
+      ["✓ Compatibility", () => setHardwareTab("compatibility")],
+      ["🩺 Diagnostics", () => { setHardwareTab("diagnostics"); postHwAction("/api/resources/diagnostics/run"); }],
+    ]) {
+      const b = rmEl("button", "btn btn-secondary btn-xs", lbl);
+      b.type = "button";
+      b.addEventListener("click", fn);
+      qRow.append(b);
+    }
+    qa.append(qRow);
+    el.rmTabContent.append(qa);
+    return;
+  }
+
+  if (tab === "hardware") {
+    for (const g of det.gpus || []) {
+      const gc = rmEl("div", "rm-card");
+      const gh = rmEl("div", "downloads-settings-row");
+      gh.append(rmEl("span", "rm-card-title", `${g.name} (${g.vendor || "GPU"} · ${g.provider || "None"})`), rmEl("span", "downloads-mini-tag done", g.is_primary ? "Selected" : `GPU ${g.index}`));
+      const kvs = rmEl("div", "rm-kv-grid");
+      for (const [k, v] of [
+        ["Utilization", hwNum(g.util_pct) !== null ? `${Math.round(g.util_pct)}%` : "Unavailable"],
+        ["Temperature", rmFmtTemp(g.temp_c, tu)],
+        ["Power", hwNum(g.power_w) !== null ? `${Math.round(g.power_w)} W` : "Unavailable"],
+        ["Core Clock", hwNum(g.core_clock_mhz) !== null ? `${g.core_clock_mhz} MHz` : "Unavailable"],
+        ["Fan Speed", hwNum(g.fan_pct) !== null ? `${Math.round(g.fan_pct)}%` : "Unavailable"],
+        ["Memory Clock", hwNum(g.mem_clock_mhz) !== null ? `${g.mem_clock_mhz} MHz` : "Unavailable"],
+        ["Hotspot Temp", rmFmtTemp(g.hotspot_temp_c, tu)],
+        ["Throttle", g.thermal_throttling === true ? "Throttling!" : g.thermal_throttling === false ? "Normal" : "Unavailable"],
+      ]) {
+        const cell = rmEl("div");
+        cell.append(rmEl("div", "rm-kv-label", k), rmEl("div", "rm-kv-val", v));
+        kvs.append(cell);
+      }
+      gc.append(gh, kvs);
+      if (g.history_util && g.history_util.length >= 2) {
+        gc.append(buildMultiSeriesSvg([[g.history_util, "#22d3ee", 100]], 52));
+      }
+      el.rmTabContent.append(gc);
+    }
+    const cpu = det.cpu || {};
+    const cc = rmEl("div", "rm-card");
+    cc.append(rmEl("div", "rm-card-title", `Processor — ${cpu.name || s.cpu_name || "CPU"}`), rmEl("div", "downloads-item-sub", `Util: ${hwNum(cpu.util_pct) !== null ? `${Math.round(cpu.util_pct)}%` : "Unavailable"} · Temp: ${rmFmtTemp(cpu.temp_c, tu)} · Clock: ${hwNum(cpu.clock_mhz) !== null ? `${cpu.clock_mhz} MHz` : "Unavailable"} · Threads: ${cpu.logical_threads || s.cpu_threads || 0}`));
+    el.rmTabContent.append(cc);
+
+    const mem = det.memory || {};
+    const mc = rmEl("div", "rm-card");
+    mc.append(rmEl("div", "rm-card-title", "System Memory"), rmEl("div", "downloads-item-sub", `Used: ${rmFmtMemGb(mem.used_gb, mu)} / ${rmFmtMemGb(mem.total_gb, mu)} · Avail: ${rmFmtMemGb(mem.available_gb, mu)} · Committed: ${rmFmtMemGb(mem.committed_gb, mu)} · Pressure: ${mem.pressure || "Unknown"}`));
+    el.rmTabContent.append(mc);
+
+    const st = det.storage || {};
+    const sc = rmEl("div", "rm-card");
+    sc.append(rmEl("div", "rm-card-title", "Storage & ClipForge Directories"));
+    for (const d of st.drives || []) {
+      sc.append(rmEl("div", "downloads-item-sub", `${d.volume} (${d.label}): ${Math.round(d.free_gb)} GB free / ${Math.round(d.total_gb)} GB (${Math.round(d.pct)}%)`));
+    }
+    el.rmTabContent.append(sc);
+
+    const net = det.network || {};
+    const nc = rmEl("div", "rm-card");
+    nc.append(rmEl("div", "rm-card-title", `Network — ${net.adapter || "Adapter"}`), rmEl("div", "downloads-item-sub", `Down: ${hwNum(net.download_mbps) !== null ? `${net.download_mbps} MB/s` : "Unavailable"} · Up: ${hwNum(net.upload_mbps) !== null ? `${net.upload_mbps} MB/s` : "Unavailable"} · Model Traffic: ${net.clipforge_download_mbps || 0} MB/s`));
+    el.rmTabContent.append(nc);
+    return;
+  }
+
+  if (tab === "models") {
+    const ms = hw.models_state || {};
+    const hdr = rmEl("div", "rm-card");
+    const top = rmEl("div", "downloads-settings-row");
+    top.append(rmEl("span", "rm-card-title", `Loaded Models (${ms.loaded_count || 0}) · Attributed: ${rmFmtMemGb((ms.attributed_model_vram_mb || 0) / 1024, mu)} · Other: ${rmFmtMemGb(ms.other_allocations_mb != null ? ms.other_allocations_mb / 1024 : null, mu)}`));
+    const uBtn = rmEl("button", "btn btn-secondary btn-xs", "🧹 Unload Inactive");
+    uBtn.type = "button";
+    uBtn.addEventListener("click", () => postHwAction("/api/resources/models/unload-inactive"));
+    top.append(uBtn);
+    hdr.append(top, rmEl("div", "downloads-item-sub", ms.selective_unload_note || ""));
+    el.rmTabContent.append(hdr);
+
+    for (const m of (ms.items || []).slice(0, 30)) {
+      const card = rmEl("div", "rm-card");
+      const r1 = rmEl("div", "downloads-settings-row");
+      r1.append(rmEl("span", "rm-card-title", `${m.name} [${m.status}]`), rmEl("span", "downloads-mini-tag", m.vram_mb != null ? `${rmFmtMemGb(m.vram_mb / 1024, mu)} (${m.memory_source})` : "Unloaded"));
+      const r2 = rmEl("div", "downloads-item-sub", `${m.category} · ${m.quantization}/${m.precision} · ${m.file_size_gb != null ? `${m.file_size_gb} GB` : "N/A"} · ${m.source}`);
+      const act = rmEl("div", "downloads-chip-row");
+      const pBtn = rmEl("button", "btn btn-ghost btn-xs", m.pinned ? "Unpin" : "📌 Pin");
+      pBtn.type = "button";
+      pBtn.addEventListener("click", () => postHwAction(`/api/resources/models/${encodeURIComponent(m.id)}/pin`, { pinned: !m.pinned }));
+      act.append(pBtn);
+      card.append(r1, r2, act);
+      el.rmTabContent.append(card);
+    }
+    return;
+  }
+
+  if (tab === "processes") {
+    const ps = hw.processes_state || {};
+    const hdr = rmEl("div", "rm-card");
+    hdr.append(rmEl("div", "rm-card-title", `Processes — ${ps.active_jobs || 0} active · ${ps.queued_jobs || 0} queued · ${ps.active_downloads || 0} downloads`));
+    el.rmTabContent.append(hdr);
+
+    for (const p of ps.items || []) {
+      const card = rmEl("div", "rm-card");
+      const r1 = rmEl("div", "downloads-settings-row");
+      r1.append(rmEl("span", "rm-card-title", `${p.name} (${p.status})`), rmEl("span", "downloads-mini-tag", p.category));
+      const r2 = rmEl("div", "downloads-item-sub", `Backend: ${p.backend} · VRAM: ${p.vram_mb != null ? rmFmtMemGb(p.vram_mb / 1024, mu) : "Unavailable"} · RAM: ${p.ram_mb != null ? rmFmtMemGb(p.ram_mb / 1024, mu) : "Unavailable"} · ${p.stage || ""}`);
+      card.append(r1, r2);
+      if (p.can_cancel) {
+        const cBtn = rmEl("button", "btn btn-ghost btn-xs", "✕ Cancel");
+        cBtn.type = "button";
+        cBtn.addEventListener("click", () => postHwAction(`/api/resources/processes/${encodeURIComponent(p.id)}/action`, { action: "cancel", confirmed: true }));
+        card.append(cBtn);
+      }
+      el.rmTabContent.append(card);
+    }
+    return;
+  }
+
+  if (tab === "compatibility") {
+    const bc = rmEl("div", "rm-card");
+    bc.append(rmEl("div", "rm-card-title", "Acceleration Backends"));
+    for (const b of hw.backends || []) {
+      bc.append(rmEl("div", "downloads-item-sub", `${b.name}: ${b.status}${b.detail ? ` (${b.detail})` : ""}`));
+    }
+    el.rmTabContent.append(bc);
+
+    const ic = rmEl("div", "rm-card");
+    ic.append(rmEl("div", "rm-card-title", "Interactive Model Compatibility Checker"));
+    const controls = rmEl("div", "downloads-chip-row");
+    const sel = document.createElement("select");
+    sel.className = "select-compact";
+    for (const c of hw.compatibility || []) {
+      const opt = document.createElement("option");
+      opt.value = c.id;
+      opt.textContent = c.name;
+      if (c.id === hwUiState.compatModel) opt.selected = true;
+      sel.append(opt);
+    }
+    sel.addEventListener("change", () => { hwUiState.compatModel = sel.value; });
+    const evalBtn = rmEl("button", "btn btn-primary btn-xs", "Evaluate");
+    evalBtn.type = "button";
+    evalBtn.addEventListener("click", async () => {
+      try {
+        const res = await apiCall("/api/resources/compatibility/check", "POST", {
+          model_id: hwUiState.compatModel,
+          resolution: hwUiState.compatRes,
+          batch_size: hwUiState.compatBatch,
+          enable_offload: hwUiState.compatOffload,
+        });
+        hwUiState.compatEval = res.evaluation;
+        renderResourceManagerBody(hw);
+      } catch (err) { showToast(err.message, "error"); }
+    });
+    controls.append(sel, evalBtn);
+    ic.append(controls);
+    if (hwUiState.compatEval) {
+      const ev = hwUiState.compatEval;
+      ic.append(rmEl("div", "rm-card-title", `${ev.model_name} — ${ev.verdict_label}`), rmEl("div", "downloads-item-sub", ev.summary));
+      for (const rec of ev.recommendations || []) {
+        ic.append(rmEl("div", "downloads-item-sub", `• ${rec}`));
+      }
+    }
+    el.rmTabContent.append(ic);
+
+    const dc = rmEl("div", "rm-card");
+    dc.append(rmEl("div", "rm-card-title", "Dependency Validation"));
+    for (const d of hw.dependencies || []) {
+      dc.append(rmEl("div", "downloads-item-sub", `${d.name}: [${d.status}] ${d.version} — ${d.detail}`));
+    }
+    el.rmTabContent.append(dc);
+    return;
+  }
+
+  if (tab === "performance") {
+    const ps = hw.settings || {};
+    const pc = rmEl("div", "rm-card");
+    pc.append(rmEl("div", "rm-card-title", `Performance Profile (Recommended: ${s.recommended_profile || "auto"})`));
+    const prow = rmEl("div", "downloads-chip-row");
+    for (const [pid, lbl] of [["auto", "Automatic"], ["max_performance", "Max Perf"], ["balanced", "Balanced"], ["low_vram", "Low-Memory"], ["background", "Background"], ["eco_quiet", "Eco / Quiet"]]) {
+      const b = rmEl("button", `btn btn-ghost btn-xs ${ps.profile === pid ? "active-chip" : ""}`, lbl);
+      b.type = "button";
+      b.addEventListener("click", () => postHwAction("/api/hardware/profile", { profile: pid }));
+      prow.append(b);
+    }
+    pc.append(prow);
+    const rrow = rmEl("div", "downloads-chip-row");
+    rrow.append(rmEl("span", "downloads-item-sub", "Reserved VRAM:"));
+    for (const g of [1, 1.5, 2, 3, 4]) {
+      const b = rmEl("button", `btn btn-ghost btn-xs ${Math.abs((ps.reserve_vram_gb || 2) - g) < 0.1 ? "active-chip" : ""}`, `${g} GB`);
+      b.type = "button";
+      b.addEventListener("click", () => postHwAction("/api/hardware/profile", { reserve_vram_gb: g }));
+      rrow.append(b);
+    }
+    pc.append(rrow);
+    const cleanBtn = rmEl("button", "btn btn-secondary btn-xs", "🗑 Clean Temp Cache");
+    cleanBtn.type = "button";
+    cleanBtn.addEventListener("click", () => postHwAction("/api/resources/storage/clean-temp"));
+    pc.append(cleanBtn);
+    el.rmTabContent.append(pc);
+
+    const b = hw.benchmarks || {};
+    const bc = rmEl("div", "rm-card");
+    const bh = rmEl("div", "downloads-settings-row");
+    bh.append(rmEl("span", "rm-card-title", "System Performance Benchmark"));
+    const rb = rmEl("button", "btn btn-primary btn-xs", b.running ? "Running…" : "⚡ Run Benchmark");
+    rb.type = "button";
+    rb.disabled = Boolean(b.running);
+    rb.addEventListener("click", () => postHwAction("/api/hardware/benchmark/run"));
+    bh.append(rb);
+    bc.append(bh);
+    if ((b.quick_runs || []).length > 0) {
+      const last = b.quick_runs[0];
+      bc.append(rmEl("div", "downloads-item-sub", `Score: ${last.score}/100 (${last.rating}) · CPU ${last.cpu_hash_mbps} MB/s · RAM ${last.ram_bandwidth_gbps} GB/s · Encode (${last.encode_codec}) ${last.encode_fps} fps`));
+    }
+    el.rmTabContent.append(bc);
+    return;
+  }
+
+  // History & Diagnostics Tab
+  const ser = hw.history_window?.series || hw.history || {};
+  const hc = rmEl("div", "rm-card");
+  hc.append(
+    rmEl("div", "rm-card-title", `Resource History (${hwUiState.graphRange})`),
+    buildMultiSeriesSvg([[ser.gpu_util || [], "#22d3ee", 100], [ser.vram_pct || [], "#a855f7", 100], [ser.cpu_util || [], "#fbbf24", 100], [ser.ram_pct || [], "#34d399", 100]], 120),
+  );
+  el.rmTabContent.append(hc);
+
+  const dc = rmEl("div", "rm-card");
+  dc.append(rmEl("div", "rm-card-title", "Diagnostics & Sanitized Exports"));
+  const drow = rmEl("div", "downloads-chip-row");
+  const runD = rmEl("button", "btn btn-primary btn-xs", "🩺 Run Diagnostics");
+  runD.type = "button";
+  runD.addEventListener("click", () => postHwAction("/api/resources/diagnostics/run"));
+  drow.append(runD);
+  for (const fmt of ["txt", "json", "csv"]) {
+    const a = rmEl("a", "btn btn-secondary btn-xs", `Export ${fmt.toUpperCase()}`);
+    a.href = withToken(`/api/resources/diagnostics/export?format=${fmt}&range=${encodeURIComponent(hwUiState.graphRange)}`);
+    a.download = `clipforge_diagnostics.${fmt}`;
+    drow.append(a);
+  }
+  const clrH = rmEl("button", "btn btn-ghost btn-xs", "Clear History");
+  clrH.type = "button";
+  clrH.addEventListener("click", () => postHwAction("/api/resources/history/clear"));
+  drow.append(clrH);
+  dc.append(drow);
+  if (hw.last_diagnostics?.checks) {
+    for (const c of hw.last_diagnostics.checks) {
+      dc.append(rmEl("div", "downloads-item-sub", `[${c.status.toUpperCase()}] ${c.name}: ${c.detail}`));
+    }
+  }
+  el.rmTabContent.append(dc);
+
+  const ec = rmEl("div", "rm-card");
+  ec.append(rmEl("div", "rm-card-title", `System Event Log (${(hw.events || []).length})`));
+  for (const ev of (hw.events || []).slice(0, 20)) {
+    ec.append(rmEl("div", "downloads-item-sub", `[${ev.category}] ${ev.message}`));
+  }
+  el.rmTabContent.append(ec);
 }
 
 function renderHardwareMonitor(hw, partial) {
   if (!el.btnHardwareCircle || !hw) return;
-  if (partial && hwUiState.lastData && (!hw.compatibility || hw.compatibility.length === 0)) {
+  if (partial && hwUiState.lastData && (!hw.backends || hw.backends.length === 0)) {
     hw = {
-      ...hw,
-      compatibility: hwUiState.lastData.compatibility || [],
-      compat_warning_count: hwUiState.lastData.compat_warning_count || 0,
-      compat_tight_count: hwUiState.lastData.compat_tight_count || 0,
+      ...hwUiState.lastData,
+      readings: hw.readings || hwUiState.lastData.readings,
+      specs: hw.specs || hwUiState.lastData.specs,
+      history: hw.history || hwUiState.lastData.history,
     };
   }
   hwUiState.lastData = hw;
 
   const r = hw.readings || {};
   const s = hw.specs || {};
-  const notes = r.gpu_unavailable_notes || {};
-  const hasGpu = Boolean(s.gpu_available);
-  const gpuUtil = hwNum(r.gpu_util_pct);
-  const vramUsed = hwNum(r.vram_used_gb);
-  const vramTotal = hwNum(r.vram_total_gb);
-  const vramPct = hwNum(r.vram_pct);
-  const gpuTemp = hwNum(r.gpu_temp_c);
-  const gpuPow = hwNum(r.gpu_power_w);
-  const gpuPowLim = hwNum(r.gpu_power_limit_w);
-  const gpuFan = hwNum(r.gpu_fan_pct);
-  const cpuUtil = hwNum(r.cpu_util_pct);
-  const cpuTemp = hwNum(r.cpu_temp_c);
-  const ramUsed = hwNum(r.ram_used_gb);
-  const ramTotal = hwNum(r.ram_total_gb);
-  const ramPct = hwNum(r.ram_pct);
+  const mon = hw.monitoring || {};
+  const ai = hw.ai_summary || {};
+  const health = hw.health || {};
+  const tu = mon.temp_unit || "C";
+  const mu = mon.mem_unit || "GB";
 
-  const ringPct = hasGpu ? (vramPct ?? gpuUtil ?? cpuUtil) : cpuUtil;
+  const ringMetric = mon.ring_metric || "gpu";
+  let ringPct = hwNum(r.gpu_util_pct) ?? hwNum(r.vram_pct) ?? hwNum(r.cpu_util_pct);
+  if (ringMetric === "vram") ringPct = hwNum(r.vram_pct) ?? hwNum(r.gpu_util_pct) ?? hwNum(r.cpu_util_pct);
+  else if (ringMetric === "cpu") ringPct = hwNum(r.cpu_util_pct);
+  else if (ringMetric === "ram") ringPct = hwNum(r.ram_pct);
+  else if (ringMetric === "pressure") {
+    const vals = [r.gpu_util_pct, r.vram_pct, r.cpu_util_pct, r.ram_pct].map(hwNum).filter((v) => v !== null);
+    ringPct = vals.length ? Math.max(...vals) : null;
+  }
+
   const ringFrac = ringPct !== null ? Math.max(0.03, Math.min(1, ringPct / 100)) : 0;
-  const ringCol =
-    hasGpu && (vramPct !== null || gpuTemp !== null || gpuUtil !== null)
-      ? hwColorForPct(Math.max(vramPct ?? 0, gpuTemp !== null && gpuTemp >= 85 ? 95 : 0, gpuUtil ?? 0))
-      : hwColorForPct(cpuUtil);
+  const ringCol = mon.paused ? "#94a3b8" : health.level === "critical" ? "#ef4444" : health.level === "warning" ? "#f59e0b" : hwColorForPct(ringPct);
 
   const circ = 2 * Math.PI * 15;
   if (el.hardwareRingArc) {
@@ -5744,376 +6196,52 @@ function renderHardwareMonitor(hw, partial) {
     el.hardwareRingArc.style.stroke = ringCol;
   }
   const wavePath = document.getElementById("hardwareWavePath");
-  if (wavePath) {
-    wavePath.setAttribute("stroke", ringCol);
-  }
+  if (wavePath) wavePath.setAttribute("stroke", ringCol);
 
-  // Hover quick-view
   if (el.hardwareHoverBody) {
     el.hardwareHoverBody.innerHTML = "";
-    const top = document.createElement("div");
-    top.className = "downloads-overall-top";
-    const tl = document.createElement("span");
-    tl.textContent = "Live Hardware";
-    const tr = document.createElement("span");
-    tr.className = "downloads-mini-tag";
-    tr.textContent = hw.settings?.profile || "auto";
-    top.append(tl, tr);
-    el.hardwareHoverBody.appendChild(top);
+    const top = rmEl("div", "downloads-overall-top");
+    top.append(rmEl("span", "", "System Monitoring"), rmEl("span", "downloads-mini-tag", mon.paused ? "Paused" : "Live"));
+    el.hardwareHoverBody.append(top);
+    const prov = s.gpu_provider && s.gpu_provider !== "None" ? ` · ${s.gpu_provider}` : "";
+    el.hardwareHoverBody.append(rmEl("div", "downloads-item-sub", `${s.gpu_name || "No supported GPU"}${prov}`));
 
-    const gname = document.createElement("div");
-    gname.className = "downloads-item-sub";
-    const provTag = s.gpu_provider && s.gpu_provider !== "None" ? ` · ${s.gpu_provider}` : "";
-    gname.textContent = `${s.gpu_name || "No supported GPU detected"}${provTag}`;
-    el.hardwareHoverBody.appendChild(gname);
-
-    const vramHoverVal =
-      vramUsed !== null && vramTotal !== null
-        ? `${vramUsed.toFixed(1)}/${vramTotal.toFixed(1)} GB`
-        : vramTotal !== null
-          ? `Used N/A / ${vramTotal.toFixed(1)} GB`
-          : "Unavailable";
     const rows = [
-      ["GPU", gpuUtil !== null ? `${Math.round(gpuUtil)}%` : "Unavailable", gpuUtil],
-      ["VRAM", vramHoverVal, vramPct],
-      ["CPU", cpuUtil !== null ? `${Math.round(cpuUtil)}%` : "Unavailable", cpuUtil],
-      [
-        "RAM",
-        ramUsed !== null && ramTotal !== null ? `${ramUsed.toFixed(1)}/${ramTotal.toFixed(1)} GB` : "Unavailable",
-        ramPct,
-      ],
+      ["GPU", hwNum(r.gpu_util_pct) !== null ? `${Math.round(r.gpu_util_pct)}%` : "Unavailable", hwNum(r.gpu_util_pct)],
+      ["VRAM", hwNum(r.vram_used_gb) !== null && hwNum(r.vram_total_gb) !== null ? `${rmFmtMemGb(r.vram_used_gb, mu)} / ${rmFmtMemGb(r.vram_total_gb, mu)}` : "Unavailable", hwNum(r.vram_pct)],
+      ["CPU", hwNum(r.cpu_util_pct) !== null ? `${Math.round(r.cpu_util_pct)}%` : "Unavailable", hwNum(r.cpu_util_pct)],
+      ["RAM", hwNum(r.ram_used_gb) !== null && hwNum(r.ram_total_gb) !== null ? `${rmFmtMemGb(r.ram_used_gb, mu)} / ${rmFmtMemGb(r.ram_total_gb, mu)}` : "Unavailable", hwNum(r.ram_pct)],
     ];
     for (const [lbl, val, pct] of rows) {
-      const row = document.createElement("div");
-      row.className = "downloads-hover-row";
-      const l = document.createElement("span");
-      l.textContent = lbl;
-      const v = document.createElement("span");
+      const row = rmEl("div", "downloads-hover-row");
+      const v = rmEl("span", "", val);
       v.style.color = hwColorForPct(pct);
-      v.textContent = val;
-      row.append(l, v);
-      const bar = document.createElement("div");
-      bar.className = "hw-mini-bar";
-      const bf = document.createElement("div");
-      bf.className = "hw-mini-bar-fill";
+      row.append(rmEl("span", "", lbl), v);
+      const bar = rmEl("div", "hw-mini-bar");
+      const bf = rmEl("div", "hw-mini-bar-fill");
       bf.style.width = `${pct !== null ? Math.max(0, Math.min(100, pct)) : 0}%`;
       bf.style.background = hwColorForPct(pct);
-      bar.appendChild(bf);
+      bar.append(bf);
       el.hardwareHoverBody.append(row, bar);
     }
-
-    const meta = document.createElement("div");
-    meta.className = "downloads-hover-meta";
-    const gt = gpuTemp !== null ? `${Math.round(gpuTemp)}°C` : "N/A";
-    const gp = gpuPow !== null ? `${Math.round(gpuPow)}W` : "N/A";
-    const ct = cpuTemp !== null ? `${Math.round(cpuTemp)}°C` : "N/A";
-    meta.textContent = `🌡 GPU ${gt} · ⚡ ${gp} · CPU ${ct}`;
-    const hint = document.createElement("div");
-    hint.className = "downloads-hover-hint";
-    hint.textContent = "Click for sparklines, VRAM compatibility, benchmarks & profiles";
-    el.hardwareHoverBody.append(meta, hint);
+    el.hardwareHoverBody.append(
+      rmEl("div", "downloads-hover-meta", `GPU ${rmFmtTemp(r.gpu_temp_c, tu)} · Models ${ai.loaded_models ?? 0} · Jobs ${ai.active_jobs ?? 0} · ${hw.settings?.profile || "auto"}`),
+      rmEl("div", "downloads-hover-hint", "Click to open Resource Manager"),
+    );
   }
 
-  if (el.hwTierBadge) el.hwTierBadge.textContent = s.hardware_tier || "Local";
-  if (el.hwTabCompat) {
-    const wc = hw.compat_warning_count || 0;
-    el.hwTabCompat.textContent = wc > 0 ? `Models (${wc}⚠)` : "Models";
+  if (el.hwTierBadge) el.hwTierBadge.textContent = health.status || "System operational";
+  if (el.rmRefreshBadge) {
+    const ms = Number(mon.refresh_ms || 1000);
+    el.rmRefreshBadge.textContent = mon.paused ? "Paused" : ms < 1000 ? `Refresh: ${ms}ms` : `Refresh: ${ms / 1000}s`;
   }
+  if (el.btnRmPause) el.btnRmPause.textContent = mon.paused ? "▶" : "⏸";
+  if (el.rmFooterLeft) el.rmFooterLeft.textContent = `Local system · ${mon.paused ? "Monitoring paused" : "Monitoring active"}`;
+  if (el.rmFooterRight) el.rmFooterRight.textContent = ai.comfyui_online ? `ComfyUI Online${ai.comfyui_latency_ms != null ? ` (${Math.round(ai.comfyui_latency_ms)} ms)` : ""}` : "ComfyUI Offline";
 
-  // Live Tab
-  if (el.hwSpecsBanner) {
-    el.hwSpecsBanner.innerHTML = "";
-    const row1 = document.createElement("div");
-    row1.className = "downloads-settings-row";
-    const gn = document.createElement("span");
-    gn.className = "downloads-settings-title";
-    gn.textContent = s.gpu_name || "No supported GPU detected";
-    const dr = document.createElement("span");
-    dr.className = "downloads-footer-ready";
-    const vdrParts = [];
-    if (s.gpu_vendor) vdrParts.push(s.gpu_vendor);
-    if (s.gpu_driver) vdrParts.push(`Driver ${s.gpu_driver}`);
-    dr.textContent = vdrParts.join(" · ");
-    row1.append(gn, dr);
-    const row2 = document.createElement("div");
-    row2.className = "downloads-item-sub";
-    const ramSpecStr = hwNum(s.ram_total_gb) !== null ? `${s.ram_total_gb.toFixed(0)} GB RAM` : "RAM Unavailable";
-    row2.textContent = `${s.cpu_name || "CPU"} · ${s.cpu_threads || 0} threads · ${ramSpecStr}`;
-    const row3 = document.createElement("div");
-    row3.className = "downloads-item-sub";
-    row3.textContent = `Providers: GPU ${s.gpu_provider || "None"} · CPU ${s.cpu_provider || "OS"} · RAM ${s.ram_provider || "OS"}`;
-    el.hwSpecsBanner.append(row1, row2, row3);
-  }
-
-  if (el.hwMetricsGrid) {
-    el.hwMetricsGrid.innerHTML = "";
-    const drv = (r.storage || [])[0];
-    const powPct = gpuPow !== null && gpuPowLim !== null && gpuPowLim > 0 ? (gpuPow / gpuPowLim) * 100 : null;
-    const vramTileVal =
-      vramUsed !== null && vramTotal !== null
-        ? `${vramUsed.toFixed(1)} / ${vramTotal.toFixed(1)} GB`
-        : vramTotal !== null
-          ? "Usage Unavailable"
-          : "Unavailable";
-    const vramTileSub =
-      vramPct !== null
-        ? `${Math.round(vramPct)}%${s.gpu_unified_memory ? " unified" : ""}`
-        : vramTotal !== null
-          ? `${vramTotal.toFixed(1)} GB total`
-          : notes.vram_total_mb || "Not reported";
-    const tiles = [
-      [
-        "GPU UTIL",
-        gpuUtil !== null ? `${Math.round(gpuUtil)}%` : "Unavailable",
-        gpuUtil !== null ? r.gpu_provider || "Compute" : notes.util_pct || "Unavailable",
-        gpuUtil,
-        hwColorForPct(gpuUtil),
-      ],
-      ["VRAM", vramTileVal, vramTileSub, vramPct, hwColorForPct(vramPct)],
-      [
-        "GPU TEMP",
-        gpuTemp !== null ? `${Math.round(gpuTemp)}°C` : "Unavailable",
-        gpuTemp !== null ? (gpuFan !== null ? `Fan ${Math.round(gpuFan)}%` : "Core") : notes.temp_c || "Unavailable",
-        gpuTemp !== null ? (gpuTemp / 95) * 100 : null,
-        hwColorForTemp(gpuTemp),
-      ],
-      [
-        "GPU POWER",
-        gpuPow !== null ? `${Math.round(gpuPow)} W` : "Unavailable",
-        gpuPow !== null
-          ? gpuPowLim !== null
-            ? `Limit ${Math.round(gpuPowLim)}W`
-            : "Board"
-          : notes.power_w || "Unavailable",
-        powPct ?? (gpuPow !== null ? (gpuPow / 450) * 100 : null),
-        gpuPow !== null ? "#a855f7" : "#94a3b8",
-      ],
-      [
-        "CPU UTIL",
-        cpuUtil !== null ? `${Math.round(cpuUtil)}%` : "Unavailable",
-        cpuUtil !== null ? `${s.cpu_threads || 0}T` : r.cpu_provider || "Unavailable",
-        cpuUtil,
-        hwColorForPct(cpuUtil),
-      ],
-      [
-        "CPU TEMP",
-        cpuTemp !== null ? `${Math.round(cpuTemp)}°C` : "Unavailable",
-        r.cpu_temp_source || "Unavailable",
-        cpuTemp,
-        hwColorForTemp(cpuTemp),
-      ],
-      [
-        "SYSTEM RAM",
-        ramUsed !== null && ramTotal !== null ? `${ramUsed.toFixed(1)} / ${ramTotal.toFixed(1)} GB` : "Unavailable",
-        ramPct !== null ? `${Math.round(ramPct)}%` : r.ram_provider || "Unavailable",
-        ramPct,
-        hwColorForPct(ramPct),
-      ],
-      [
-        drv ? `STORAGE (${drv.volume})` : "STORAGE",
-        drv ? `${Math.round(drv.free_gb)} GB free` : "Unavailable",
-        drv ? `${Math.round(drv.pct)}% used` : "No volume",
-        drv ? hwNum(drv.pct) : null,
-        hwColorForPct(drv ? hwNum(drv.pct) : null),
-      ],
-    ];
-    for (const [lbl, val, sub, pct, col] of tiles) {
-      const t = document.createElement("div");
-      t.className = "downloads-metric-tile";
-      const hd = document.createElement("div");
-      hd.className = "hw-tile-head";
-      const hl = document.createElement("span");
-      hl.textContent = lbl;
-      const hs = document.createElement("span");
-      hs.textContent = sub;
-      hd.append(hl, hs);
-      const v = document.createElement("div");
-      v.className = "downloads-metric-val";
-      v.style.color = col;
-      v.textContent = val;
-      const bar = document.createElement("div");
-      bar.className = "hw-mini-bar";
-      const bf = document.createElement("div");
-      bf.className = "hw-mini-bar-fill";
-      bf.style.width = `${pct !== null ? Math.max(0, Math.min(100, pct)) : 0}%`;
-      bf.style.background = col;
-      bar.appendChild(bf);
-      t.append(hd, v, bar);
-      el.hwMetricsGrid.appendChild(t);
-    }
-  }
-  renderHwSparklines(hw.history);
-
-  // Compatibility Tab
-  if (el.hwCompatList) {
-    const compat = hw.compatibility || [];
-    const optCnt = compat.filter((c) => c.status === "optimal").length;
-    if (el.hwCompatSummary) {
-      el.hwCompatSummary.textContent = `${optCnt} Optimal · ${hw.compat_tight_count || 0} Tight · ${hw.compat_warning_count || 0} Warn`;
-    }
-    const filtered = compat.filter((c) => {
-      if (hwUiState.compatFilter === "warn") return c.status !== "optimal";
-      if (hwUiState.compatFilter === "video") return c.kind === "video";
-      if (hwUiState.compatFilter === "image") return c.kind === "image";
-      return true;
-    });
-    el.hwCompatList.innerHTML = "";
-    for (const item of filtered) {
-      const card = document.createElement("div");
-      card.className = "downloads-item-card";
-      const top = document.createElement("div");
-      top.className = "downloads-item-top";
-      const nm = document.createElement("span");
-      nm.className = "downloads-item-name";
-      nm.textContent = item.name || item.id;
-      const badges = document.createElement("div");
-      badges.className = "downloads-item-badges";
-      if (item.ready) {
-        const rb = document.createElement("span");
-        rb.className = "downloads-mini-tag";
-        rb.textContent = "Installed";
-        badges.appendChild(rb);
-      }
-      const sb = document.createElement("span");
-      sb.className = `downloads-mini-tag ${item.status === "warning" ? "failed" : item.status === "tight" ? "paused" : "done"}`;
-      sb.textContent = item.status === "warning" ? "Exceeds VRAM" : item.status === "tight" ? "Tight" : "Optimal";
-      badges.appendChild(sb);
-      top.append(nm, badges);
-      const meta = document.createElement("div");
-      meta.className = "downloads-item-sub";
-      meta.textContent = `Est. VRAM: ${item.est_vram_gb} GB · Rec. RAM: ${item.est_ram_gb} GB · Disk: ${item.disk_gb} GB`;
-      card.append(top, meta);
-      if (item.warning) {
-        const w = document.createElement("div");
-        w.className = "downloads-item-err";
-        w.style.color = item.status === "warning" ? "#f87171" : "#fbbf24";
-        w.textContent = `⚠ ${item.warning}`;
-        card.appendChild(w);
-      }
-      el.hwCompatList.appendChild(card);
-    }
-  }
-
-  // Benchmarks Tab
-  const b = hw.benchmarks || {};
-  if (el.btnRunHwBench) {
-    el.btnRunHwBench.disabled = Boolean(b.running);
-    el.btnRunHwBench.textContent = b.running ? "Running…" : "⚡ Run Benchmark";
-  }
-  if (el.btnClearHwBench) {
-    el.btnClearHwBench.classList.toggle("hidden", (b.quick_runs || []).length === 0 && (b.job_runs || []).length === 0);
-  }
-  if (el.hwBenchSummary) {
-    el.hwBenchSummary.innerHTML = "";
-    if (b.running) {
-      const st = document.createElement("div");
-      st.className = "downloads-item-sub";
-      st.textContent = `${b.stage || "Running…"} (${Math.round(b.pct || 0)}%)`;
-      const tr = document.createElement("div");
-      tr.className = "downloads-progress-track";
-      const fl = document.createElement("div");
-      fl.className = "downloads-progress-fill";
-      fl.style.width = `${Math.max(4, Math.min(100, b.pct || 0))}%`;
-      tr.appendChild(fl);
-      el.hwBenchSummary.append(st, tr);
-    } else if ((b.quick_runs || []).length > 0) {
-      const last = b.quick_runs[0];
-      const sc = document.createElement("div");
-      sc.className = "downloads-metric-val speed";
-      sc.textContent = `AI Readiness Score: ${last.score}/100 (${last.rating})`;
-      const det = document.createElement("div");
-      det.className = "downloads-item-sub";
-      det.textContent = `CPU ${last.cpu_hash_mbps} MB/s · RAM ${last.ram_bandwidth_gbps} GB/s · Disk W/R ${last.storage_write_mbps}/${last.storage_read_mbps} MB/s · Encode (${last.encode_codec}) ${last.encode_fps} fps`;
-      el.hwBenchSummary.append(sc, det);
-    } else {
-      const d = document.createElement("div");
-      d.className = "downloads-item-sub";
-      d.textContent = "Click Run Benchmark for a quick 4-second CPU, RAM, storage, and video encode test.";
-      el.hwBenchSummary.appendChild(d);
-    }
-  }
-  if (el.hwJobBenchList) {
-    el.hwJobBenchList.innerHTML = "";
-    const jr = b.job_runs || [];
-    if (jr.length === 0) {
-      const em = document.createElement("div");
-      em.className = "downloads-empty-box";
-      em.textContent = "Real AI generation job speeds & VRAM/thermal readings will be logged here automatically.";
-      el.hwJobBenchList.appendChild(em);
-    } else {
-      for (const j of jr) {
-        const card = document.createElement("div");
-        card.className = "downloads-item-card";
-        const top = document.createElement("div");
-        top.className = "downloads-item-top";
-        const nm = document.createElement("span");
-        nm.className = "downloads-item-name";
-        nm.textContent = `${j.model_id} (${j.kind})`;
-        const dur = document.createElement("span");
-        dur.className = "downloads-mini-tag done";
-        dur.textContent = `${j.duration_sec}s`;
-        top.append(nm, dur);
-        const sub = document.createElement("div");
-        sub.className = "downloads-item-sub";
-        const jVram = hwNum(j.vram_used_mb) !== null ? `${(j.vram_used_mb / 1024).toFixed(1)} GB` : "Unavailable";
-        const jTemp = hwNum(j.gpu_temp_c) !== null ? `${Math.round(j.gpu_temp_c)}°C` : "N/A";
-        const jPow = hwNum(j.gpu_power_w) !== null ? `${Math.round(j.gpu_power_w)}W` : "N/A";
-        sub.textContent = `VRAM ${jVram} · Temp ${jTemp} · Power ${jPow}`;
-        card.append(top, sub);
-        el.hwJobBenchList.appendChild(card);
-      }
-    }
-  }
-
-  // Profiles Tab
-  const ps = hw.settings || {};
-  if (el.hwRecProfileText) el.hwRecProfileText.textContent = s.recommended_profile ? `Recommended: ${s.recommended_profile}` : "";
-  if (el.hwProfileChipRow) {
-    el.hwProfileChipRow.querySelectorAll("button[data-prof]").forEach((btn) => {
-      btn.classList.toggle("active-chip", btn.dataset.prof === ps.profile);
-    });
-  }
-  if (el.hwProfileDesc) {
-    const meta = (hw.profiles || []).find((p) => p.id === ps.profile);
-    el.hwProfileDesc.textContent = meta?.description || "";
-  }
-  if (el.hwLastFreeText) {
-    const lf = hw.memory_mgmt?.last_free;
-    el.hwLastFreeText.textContent = lf
-      ? hwNum(lf.freed_vram_mb) !== null
-        ? `Last cleanup (${lf.reason}): freed ${Math.round(lf.freed_vram_mb)} MB`
-        : `Last cleanup (${lf.reason}): completed (VRAM telemetry unavailable)`
-      : "Unloads ComfyUI models from GPU VRAM without closing ClipForge.";
-  }
-  if (el.chkHwAutoFreeJob) el.chkHwAutoFreeJob.checked = Boolean(ps.auto_free_after_job);
-  if (el.hwAutoFreeThreshRow) {
-    el.hwAutoFreeThreshRow.querySelectorAll("button[data-thresh]").forEach((btn) => {
-      btn.classList.toggle("active-chip", Math.abs(Number(btn.dataset.thresh) - Number(ps.auto_free_vram_pct || 0)) < 0.5);
-    });
-  }
-  if (el.hwAutoFreeIdleRow) {
-    el.hwAutoFreeIdleRow.querySelectorAll("button[data-idle]").forEach((btn) => {
-      btn.classList.toggle("active-chip", Number(btn.dataset.idle) === Number(ps.auto_free_idle_sec || 0));
-    });
-  }
-  if (el.hwVramModeRow) {
-    el.hwVramModeRow.querySelectorAll("button[data-vmode]").forEach((btn) => {
-      btn.classList.toggle("active-chip", btn.dataset.vmode === ps.vram_mode);
-    });
-  }
-  if (el.hwReserveRow) {
-    el.hwReserveRow.querySelectorAll("button[data-res]").forEach((btn) => {
-      btn.classList.toggle("active-chip", Math.abs(Number(btn.dataset.res) - Number(ps.reserve_vram_gb || 2)) < 0.1);
-    });
-  }
-}
-
-async function postHwAction(path, body = {}) {
-  try {
-    const res = await apiCall(path, "POST", body);
-    if (res.hardware) renderHardwareMonitor(res.hardware, false);
-  } catch (err) {
-    showToast(err.message, "error");
+  if (hwUiState.detailOpen) {
+    renderSettingsDrawer(hw);
+    renderResourceManagerBody(hw);
   }
 }
 
@@ -6132,60 +6260,32 @@ if (el.btnHardwareCircle) {
   });
 }
 if (el.btnCloseHardwareDetail) el.btnCloseHardwareDetail.addEventListener("click", () => setHardwareDetailOpen(false));
-for (const btn of [el.hwTabLive, el.hwTabCompat, el.hwTabBench, el.hwTabProfiles]) {
-  if (btn) btn.addEventListener("click", () => setHardwareTab(btn.dataset.hwtab || "live"));
-}
-for (const btn of [el.btnHwFreeVramTop, el.btnHwFreeVramProf]) {
-  if (btn) btn.addEventListener("click", () => postHwAction("/api/hardware/free-memory"));
-}
-if (el.btnRunHwBench) el.btnRunHwBench.addEventListener("click", () => postHwAction("/api/hardware/benchmark/run"));
-if (el.btnClearHwBench) el.btnClearHwBench.addEventListener("click", () => postHwAction("/api/hardware/benchmark/clear"));
-if (el.hwCompatFilterRow) {
-  el.hwCompatFilterRow.addEventListener("click", (ev) => {
-    const b = ev.target.closest("button[data-cfilt]");
-    if (!b) return;
-    hwUiState.compatFilter = b.dataset.cfilt || "all";
-    el.hwCompatFilterRow.querySelectorAll("button[data-cfilt]").forEach((x) => x.classList.toggle("active-chip", x === b));
-    if (hwUiState.lastData) renderHardwareMonitor(hwUiState.lastData, false);
+if (el.btnRmSettings) {
+  el.btnRmSettings.addEventListener("click", () => {
+    hwUiState.showSettings = !hwUiState.showSettings;
+    if (hwUiState.lastData) renderSettingsDrawer(hwUiState.lastData);
   });
 }
-if (el.hwProfileChipRow) {
-  el.hwProfileChipRow.addEventListener("click", (ev) => {
-    const b = ev.target.closest("button[data-prof]");
-    if (b) postHwAction("/api/hardware/profile", { profile: b.dataset.prof });
+if (el.btnRmPause) {
+  el.btnRmPause.addEventListener("click", () => {
+    const paused = Boolean(hwUiState.lastData?.monitoring?.paused);
+    postHwAction("/api/resources/settings", { paused: !paused });
   });
 }
-if (el.chkHwAutoFreeJob) {
-  el.chkHwAutoFreeJob.addEventListener("change", () =>
-    postHwAction("/api/hardware/profile", { auto_free_after_job: el.chkHwAutoFreeJob.checked }),
-  );
-}
-if (el.hwAutoFreeThreshRow) {
-  el.hwAutoFreeThreshRow.addEventListener("click", (ev) => {
-    const b = ev.target.closest("button[data-thresh]");
-    if (b) postHwAction("/api/hardware/profile", { auto_free_vram_pct: Number(b.dataset.thresh || 0) });
+if (el.rmModeRow) {
+  el.rmModeRow.addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-rmmode]");
+    if (b) setRmDisplayMode(b.dataset.rmmode || "floating");
   });
 }
-if (el.hwAutoFreeIdleRow) {
-  el.hwAutoFreeIdleRow.addEventListener("click", (ev) => {
-    const b = ev.target.closest("button[data-idle]");
-    if (b) postHwAction("/api/hardware/profile", { auto_free_idle_sec: Number(b.dataset.idle || 0) });
-  });
-}
-if (el.hwVramModeRow) {
-  el.hwVramModeRow.addEventListener("click", (ev) => {
-    const b = ev.target.closest("button[data-vmode]");
-    if (b) postHwAction("/api/hardware/profile", { vram_mode: b.dataset.vmode });
-  });
-}
-if (el.hwReserveRow) {
-  el.hwReserveRow.addEventListener("click", (ev) => {
-    const b = ev.target.closest("button[data-res]");
-    if (b) postHwAction("/api/hardware/profile", { reserve_vram_gb: Number(b.dataset.res || 2) });
+if (el.rmNavRail) {
+  el.rmNavRail.addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-rmtab]");
+    if (b) setHardwareTab(b.dataset.rmtab || "overview");
   });
 }
 document.addEventListener("click", (ev) => {
-  if (!hwUiState.detailOpen || !el.hardwareAnchor) return;
+  if (!hwUiState.detailOpen || hwUiState.displayMode === "docked" || !el.hardwareAnchor) return;
   if (!el.hardwareAnchor.contains(ev.target)) setHardwareDetailOpen(false);
 });
 pollHardwareLive();

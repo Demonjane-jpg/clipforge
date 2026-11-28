@@ -2061,6 +2061,162 @@ def test_multivendor_hardware_providers_and_honest_unavailable_telemetry(tmp_pat
     assert wan_item["warning"] and "AMD" in wan_item["warning"]
 
 
+def test_clipforge_resource_manager_7tabs_safety_and_sanitized_diagnostics(tmp_path: Path, monkeypatch) -> None:
+    """Verify full ClipForge Resource Manager: unified snapshot, monitoring settings, active-job model
+    unload protection, safe process controls, interactive 7-verdict compatibility checker,
+    temp storage cleanup, diagnostics runner, and privacy-sanitized TXT/JSON/CSV exports."""
+    from clipforge import generator as gen_mod
+    from clipforge.hardware_monitor import HardwareMonitor
+    from clipforge.resource_manager import ResourceManager, sanitize_diagnostic_obj, sanitize_diagnostic_text
+
+    ws = tmp_path / "ws_rm"
+    eng = ProjectEngine(workspace_dir=ws)
+    mon = HardwareMonitor(workspace_dir=ws)
+    rm = ResourceManager(monitor=mon)
+
+    monkeypatch.setattr(web_server, "engine", eng)
+    monkeypatch.setattr(web_server, "hardware_monitor", mon)
+    monkeypatch.setattr(web_server, "resource_manager", rm)
+
+    client = TestClient(web_server.app)
+    token = re.search(r'<meta name="clipforge-token" content="([^"]+)"', client.get("/").text).group(1)
+    hdrs = {"X-ClipForge-Token": token}
+
+    # 1. Unified /api/resources/snapshot contains all 7-tab data sections
+    r_snap = client.get("/api/resources/snapshot?range=60s", headers=hdrs)
+    assert r_snap.status_code == 200
+    snap = r_snap.json()
+    for key in (
+        "specs",
+        "readings",
+        "detailed_hardware",
+        "ai_summary",
+        "health",
+        "models_state",
+        "processes_state",
+        "backends",
+        "dependencies",
+        "history_window",
+        "statistics",
+        "events",
+        "monitoring",
+        "telemetry_status",
+    ):
+        assert key in snap, f"Missing {key} in /api/resources/snapshot"
+    assert len(snap["backends"]) >= 8
+    assert len(snap["dependencies"]) >= 5
+
+    # 2. Monitoring settings persistence (refresh_ms, pause, ring_metric, units)
+    r_set = client.post(
+        "/api/resources/settings",
+        headers=hdrs,
+        json={"refresh_ms": 500, "paused": True, "ring_metric": "vram", "temp_unit": "F", "mem_unit": "GiB"},
+    )
+    assert r_set.status_code == 200
+    ms = r_set.json()["monitoring"]
+    assert ms["refresh_ms"] == 500 and ms["paused"] is True and ms["ring_metric"] == "vram" and ms["temp_unit"] == "F"
+    client.post("/api/resources/settings", headers=hdrs, json={"paused": False, "temp_unit": "C"})
+
+    # 3. Model pinning & strict active-job protection during unload-inactive
+    r_pin = client.post("/api/resources/models/z_image_turbo/pin", headers=hdrs, json={"pinned": True})
+    assert r_pin.status_code == 200 and "z_image_turbo" in r_pin.json()["pinned_models"]
+
+    active_job = gen_mod.job_manager.create("image", "z_image_turbo", "secret prompt text")
+    gen_mod.job_manager.update(active_job.id, status="running", progress_pct=40, message="Sampling step 4/10")
+    try:
+        r_unload_blocked = client.post("/api/resources/models/unload-inactive", headers=hdrs)
+        assert r_unload_blocked.status_code == 200
+        assert r_unload_blocked.json()["result"]["ok"] is False
+        assert r_unload_blocked.json()["result"]["protected_active"] is True
+    finally:
+        gen_mod.job_manager.update(active_job.id, status="canceled", message="Done test")
+
+    # 4. Safe process control refuses terminating ClipForge server or arbitrary PIDs
+    r_refuse = client.post(
+        "/api/resources/processes/svc:clipforge:99999/action",
+        headers=hdrs,
+        json={"action": "force_stop", "confirmed": True},
+    )
+    assert r_refuse.status_code == 200 and r_refuse.json()["result"]["ok"] is False
+
+    # 5. Interactive Compatibility Checker returns structured verdicts across hardware scenarios
+    ev_fit = rm.evaluate_model_compatibility(
+        "z_image_turbo",
+        resolution="1024x1024",
+        batch_size=1,
+        vram_gb_override=24.0,
+        free_vram_gb_override=20.0,
+        ram_gb_override=64.0,
+        vendor_override="NVIDIA",
+        missing_comfy_override=False,
+    )
+    assert ev_fit["verdict"] == "likely_compatible"
+
+    ev_tight = rm.evaluate_model_compatibility(
+        "wan22_i2v",
+        resolution="1280x720",
+        batch_size=2,
+        vram_gb_override=12.0,
+        free_vram_gb_override=10.0,
+        ram_gb_override=32.0,
+        vendor_override="NVIDIA",
+        missing_comfy_override=False,
+    )
+    assert ev_tight["verdict"] in ("low_memory_alt_recommended", "compatible_with_adjustments")
+    assert len(ev_tight["recommendations"]) >= 1
+
+    ev_oom = rm.evaluate_model_compatibility(
+        "ltx23",
+        vram_gb_override=4.0,
+        free_vram_gb_override=3.0,
+        ram_gb_override=16.0,
+        vendor_override="NVIDIA",
+        missing_comfy_override=False,
+    )
+    assert ev_oom["verdict"] == "insufficient_resources"
+
+    ev_nogpu = rm.evaluate_model_compatibility("wan22_i2v", vram_gb_override=0.0, missing_comfy_override=False)
+    assert ev_nogpu["verdict"] == "unsupported"
+
+    ev_dep = rm.evaluate_model_compatibility("wan22_i2v", vram_gb_override=24.0, missing_comfy_override=True)
+    assert ev_dep["verdict"] == "missing_dependencies"
+
+    r_chk = client.post(
+        "/api/resources/compatibility/check",
+        headers=hdrs,
+        json={"model_id": "z_image_turbo", "resolution": "1024x1024", "batch_size": 1, "enable_offload": False},
+    )
+    assert r_chk.status_code == 200 and r_chk.json()["evaluation"]["verdict"]
+
+    # 6. Safe temp storage cleanup
+    tmp_dir = ws / "temp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    (tmp_dir / "scratch_preview.bin").write_bytes(b"\x00" * 65536)
+    r_clean = client.post("/api/resources/storage/clean-temp", headers=hdrs)
+    assert r_clean.status_code == 200 and r_clean.json()["result"]["removed_files"] >= 1
+
+    # 7. Diagnostics run + Privacy-Sanitized Exports (TXT, JSON, CSV)
+    r_diag = client.post("/api/resources/diagnostics/run", headers=hdrs)
+    assert r_diag.status_code == 200 and len(r_diag.json()["report"]["checks"]) >= 5
+
+    sanitized_s = sanitize_diagnostic_text(f"Path: {Path.home() / 'secret'} token=abcdef1234567890")
+    assert "<USER_HOME>" in sanitized_s and "abcdef1234567890" not in sanitized_s
+    sanitized_o = sanitize_diagnostic_obj({"prompt": "my private prompt", "api_key": "sk-123456789012345"})
+    assert sanitized_o["prompt"] == "<REDACTED>" and sanitized_o["api_key"] == "<REDACTED>"
+
+    for fmt, ctype in (("json", "application/json"), ("txt", "text/plain"), ("csv", "text/csv")):
+        r_exp = client.get(f"/api/resources/diagnostics/export?format={fmt}&range=60s", headers=hdrs)
+        assert r_exp.status_code == 200
+        assert ctype in r_exp.headers.get("content-type", "")
+        assert str(Path.home()) not in r_exp.text
+        assert token not in r_exp.text
+
+    # 8. Clear history & events
+    r_clr = client.post("/api/resources/history/clear", headers=hdrs)
+    assert r_clr.status_code == 200
+
+
+
 
 
 

@@ -2,6 +2,7 @@ pub mod downloads;
 pub mod hardware;
 pub mod modals;
 pub mod panels;
+pub mod resource_manager;
 pub mod simple;
 pub mod studio;
 pub mod timeline;
@@ -184,6 +185,11 @@ pub fn render_main_layout(app: &mut ClipForgeApp, ctx: &egui::Context) {
                 });
             });
         });
+
+    // Optional Docked Right Resource Manager Sidebar (sits cleanly beside Simple & Pro workspaces)
+    if app.show_hardware_popover && app.rm_display_mode == "docked" {
+        hardware::render_docked_sidebar(app, ctx);
+    }
 
     if app.ui_mode == UiMode::Simple {
         simple::render_simple_workspace(app, ctx);

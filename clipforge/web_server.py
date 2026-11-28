@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -45,6 +45,7 @@ from .director import (
 )
 from .download_center import download_center, open_folder_in_explorer
 from .hardware_monitor import hardware_monitor
+from .resource_manager import resource_manager
 from .engine import ProjectEngine
 from .face_swapper import swap_faces_in_image
 from .generator import (
@@ -609,6 +610,56 @@ class HardwareProfileRequest(BaseModel):
     auto_free_after_job: bool | None = None
     auto_free_vram_pct: float | None = None
     auto_free_idle_sec: int | None = None
+    preferred_gpu_index: int | None = None
+    reserved_ram_gb: float | None = None
+    max_concurrent_jobs: int | None = None
+    pause_queue_on_high_vram: bool | None = None
+    enable_cpu_offload: bool | None = None
+    max_cache_gb: float | None = None
+    min_free_disk_gb: float | None = None
+
+
+class MonitoringSettingsRequest(BaseModel):
+    enabled: bool | None = None
+    paused: bool | None = None
+    refresh_ms: int | None = None
+    reduce_when_closed: bool | None = None
+    reduce_when_idle: bool | None = None
+    history_enabled: bool | None = None
+    history_retention_hours: int | None = None
+    warn_gpu_pct: float | None = None
+    warn_vram_pct: float | None = None
+    warn_cpu_pct: float | None = None
+    warn_ram_pct: float | None = None
+    warn_temp_c: float | None = None
+    warn_storage_gb: float | None = None
+    warn_cooldown_sec: int | None = None
+    show_toolbar_warnings: bool | None = None
+    desktop_notifications: bool | None = None
+    temp_unit: str | None = None
+    mem_unit: str | None = None
+    ring_metric: str | None = None
+    density: str | None = None
+    reduced_motion: bool | None = None
+    default_display_mode: str | None = None
+    remember_layout: bool | None = None
+
+
+class ModelPinRequest(BaseModel):
+    pinned: bool = True
+
+
+class CompatibilityCheckRequest(BaseModel):
+    model_id: str
+    resolution: str = "1024x1024"
+    batch_size: int = 1
+    num_frames: int = 49
+    enable_offload: bool = False
+
+
+class ProcessActionRequest(BaseModel):
+    action: str
+    confirmed: bool = False
 
 
 class CivitaiApiKeyRequest(BaseModel):
@@ -2514,28 +2565,36 @@ async def api_downloads_open_folder(req: DownloadOpenFolderRequest) -> dict[str,
 
 
 # -------------------------------------------------------------------------
-# Live Hardware Monitoring, Compatibility, Memory Mgmt, Profiles & Benchmarks
+# Live Hardware Monitoring & ClipForge Resource Manager APIs
 # -------------------------------------------------------------------------
-@app.get("/api/hardware/live")
-async def api_hardware_live() -> dict[str, Any]:
+def _sync_rm() -> ResourceManager:
     hardware_monitor.configure_workspace(engine.workspace_dir)
-    return await asyncio.to_thread(hardware_monitor.get_snapshot, include_compatibility=True)
+    if resource_manager._hw is not hardware_monitor:
+        resource_manager._hw = hardware_monitor
+    return resource_manager
+
+
+@app.get("/api/hardware/live")
+async def api_hardware_live(range: str = "60s") -> dict[str, Any]:
+    rm = _sync_rm()
+    return await asyncio.to_thread(rm.get_full_snapshot, range_key=range, include_compatibility=True)
 
 
 @app.post("/api/hardware/free-memory")
 async def api_hardware_free_memory() -> dict[str, Any]:
+    rm = _sync_rm()
     res = await asyncio.to_thread(hardware_monitor.free_memory_now, COMFYUI_URL, reason="manual")
-    snap = await asyncio.to_thread(hardware_monitor.get_snapshot, include_compatibility=True)
+    snap = await asyncio.to_thread(rm.get_full_snapshot, include_compatibility=True)
     return {"result": res, "hardware": snap}
 
 
 @app.post("/api/hardware/profile")
 async def api_hardware_update_profile(req: HardwareProfileRequest) -> dict[str, Any]:
     try:
-        hardware_monitor.configure_workspace(engine.workspace_dir)
+        rm = _sync_rm()
         patch = {k: v for k, v in req.model_dump().items() if v is not None}
         settings = await asyncio.to_thread(hardware_monitor.update_profile, patch)
-        snap = await asyncio.to_thread(hardware_monitor.get_snapshot, include_compatibility=True)
+        snap = await asyncio.to_thread(rm.get_full_snapshot, include_compatibility=True)
         return {"settings": settings, "hardware": snap}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -2543,17 +2602,119 @@ async def api_hardware_update_profile(req: HardwareProfileRequest) -> dict[str, 
 
 @app.post("/api/hardware/benchmark/run")
 async def api_hardware_run_benchmark() -> dict[str, Any]:
-    hardware_monitor.configure_workspace(engine.workspace_dir)
+    rm = _sync_rm()
     st = await asyncio.to_thread(hardware_monitor.start_quick_benchmark)
-    snap = await asyncio.to_thread(hardware_monitor.get_snapshot, include_compatibility=True)
+    snap = await asyncio.to_thread(rm.get_full_snapshot, include_compatibility=True)
     return {"benchmark": st, "hardware": snap}
 
 
 @app.post("/api/hardware/benchmark/clear")
 async def api_hardware_clear_benchmarks() -> dict[str, Any]:
+    rm = _sync_rm()
     cleared = await asyncio.to_thread(hardware_monitor.clear_benchmarks)
-    snap = await asyncio.to_thread(hardware_monitor.get_snapshot, include_compatibility=True)
+    snap = await asyncio.to_thread(rm.get_full_snapshot, include_compatibility=True)
     return {"cleared": cleared, "hardware": snap}
+
+
+@app.get("/api/resources/snapshot")
+async def api_resources_snapshot(range: str = "60s", include_compat: bool = True) -> dict[str, Any]:
+    rm = _sync_rm()
+    return await asyncio.to_thread(
+        rm.get_full_snapshot,
+        range_key=range,
+        include_compatibility=include_compat,
+    )
+
+
+@app.post("/api/resources/settings")
+async def api_resources_update_settings(req: MonitoringSettingsRequest) -> dict[str, Any]:
+    rm = _sync_rm()
+    patch = {k: v for k, v in req.model_dump().items() if v is not None}
+    mon = await asyncio.to_thread(hardware_monitor.update_monitoring_settings, patch)
+    snap = await asyncio.to_thread(rm.get_full_snapshot, include_compatibility=True)
+    return {"monitoring": mon, "hardware": snap}
+
+
+@app.post("/api/resources/models/unload-inactive")
+async def api_resources_unload_inactive() -> dict[str, Any]:
+    rm = _sync_rm()
+    res = await asyncio.to_thread(rm.unload_inactive_models)
+    snap = await asyncio.to_thread(rm.get_full_snapshot, include_compatibility=True)
+    return {"result": res, "hardware": snap}
+
+
+@app.post("/api/resources/models/{model_id:path}/pin")
+async def api_resources_pin_model(model_id: str, req: ModelPinRequest) -> dict[str, Any]:
+    rm = _sync_rm()
+    pinned = await asyncio.to_thread(hardware_monitor.set_model_pinned, model_id, req.pinned)
+    snap = await asyncio.to_thread(rm.get_full_snapshot, include_compatibility=True)
+    return {"pinned_models": pinned, "hardware": snap}
+
+
+@app.post("/api/resources/compatibility/check")
+async def api_resources_check_compat(req: CompatibilityCheckRequest) -> dict[str, Any]:
+    rm = _sync_rm()
+    evaluation = await asyncio.to_thread(
+        rm.evaluate_model_compatibility,
+        req.model_id,
+        resolution=req.resolution,
+        batch_size=req.batch_size,
+        num_frames=req.num_frames,
+        enable_offload=req.enable_offload,
+    )
+    return {"evaluation": evaluation}
+
+
+@app.post("/api/resources/processes/{proc_id:path}/action")
+async def api_resources_process_action(proc_id: str, req: ProcessActionRequest) -> dict[str, Any]:
+    rm = _sync_rm()
+    res = await asyncio.to_thread(
+        rm.perform_process_action,
+        proc_id,
+        req.action,
+        confirmed=req.confirmed,
+    )
+    snap = await asyncio.to_thread(rm.get_full_snapshot, include_compatibility=True)
+    return {"result": res, "hardware": snap}
+
+
+@app.post("/api/resources/storage/clean-temp")
+async def api_resources_clean_temp() -> dict[str, Any]:
+    rm = _sync_rm()
+    res = await asyncio.to_thread(rm.clean_temp_storage)
+    snap = await asyncio.to_thread(rm.get_full_snapshot, include_compatibility=True)
+    return {"result": res, "hardware": snap}
+
+
+@app.post("/api/resources/diagnostics/run")
+async def api_resources_run_diagnostics() -> dict[str, Any]:
+    rm = _sync_rm()
+    rep = await asyncio.to_thread(rm.run_diagnostics)
+    snap = await asyncio.to_thread(rm.get_full_snapshot, include_compatibility=True)
+    return {"report": rep, "hardware": snap}
+
+
+@app.get("/api/resources/diagnostics/export")
+async def api_resources_export_diagnostics(format: str = "json", range: str = "1h") -> Response:
+    rm = _sync_rm()
+    content, media_type, filename = await asyncio.to_thread(
+        rm.export_diagnostics,
+        format,
+        range_key=range,
+    )
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/resources/history/clear")
+async def api_resources_clear_history() -> dict[str, Any]:
+    rm = _sync_rm()
+    res = await asyncio.to_thread(rm.clear_history_and_events)
+    snap = await asyncio.to_thread(rm.get_full_snapshot, include_compatibility=True)
+    return {"result": res, "hardware": snap}
 
 
 @app.get("/api/generate/status")
