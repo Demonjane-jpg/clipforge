@@ -530,12 +530,15 @@ pub fn render_diagnostics_tab(
 
     // 2. Historical Session Statistics
     card_frame_soft().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.label(RichText::new("Session Statistics").strong().size(11.5).color(Color32::WHITE));
         ui.add_space(4.0);
         let cols = if compact { 2 } else { 4 };
+        let col_w = ((ui.available_width() - ((cols as f32 - 1.0) * 12.0)) / cols as f32).max(115.0);
         egui::Grid::new("rm_hist_stats_grid")
             .num_columns(cols)
-            .spacing(Vec2::new(10.0, 4.0))
+            .min_col_width(col_w)
+            .spacing(Vec2::new(12.0, 6.0))
             .show(ui, |ui| {
                 let fmt_p = |v: Option<f64>| v.map(|x| format!("{x:.0}%")).unwrap_or_else(|| "N/A".into());
                 mini_stat(ui, "Avg / Peak GPU", &format!("{} / {}", fmt_p(st.avg_gpu_util_pct), fmt_p(st.peak_gpu_util_pct)));
@@ -659,7 +662,13 @@ pub fn render_diagnostics_tab(
 
 fn mini_stat(ui: &mut egui::Ui, k: &str, v: &str) {
     ui.vertical(|ui| {
-        ui.label(RichText::new(k).size(9.0).color(TEXT_MUTED));
-        ui.label(RichText::new(v).strong().monospace().size(10.5).color(TEXT_PRIMARY));
+        ui.add(
+            egui::Label::new(RichText::new(k).size(9.2).color(TEXT_MUTED))
+                .wrap_mode(egui::TextWrapMode::Extend),
+        );
+        ui.add(
+            egui::Label::new(RichText::new(v).strong().monospace().size(10.5).color(TEXT_PRIMARY))
+                .wrap_mode(egui::TextWrapMode::Extend),
+        );
     });
 }

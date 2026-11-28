@@ -228,9 +228,12 @@ pub fn render_overview_tab(
             });
         });
         ui.add_space(4.0);
+        let ai_cols = if compact { 2 } else { 4 };
+        let ai_col_w = ((ui.available_width() - ((ai_cols as f32 - 1.0) * 12.0)) / ai_cols as f32).max(115.0);
         egui::Grid::new("rm_ai_summary_grid")
-            .num_columns(if compact { 2 } else { 4 })
-            .spacing(Vec2::new(10.0, 5.0))
+            .num_columns(ai_cols)
+            .min_col_width(ai_col_w)
+            .spacing(Vec2::new(12.0, 6.0))
             .show(ui, |ui| {
                 kv_mini(ui, "Loaded Models", &format!("{}", ai.loaded_models), ACCENT_CYAN);
                 kv_mini(
@@ -373,7 +376,13 @@ fn summary_card(
 
 fn kv_mini(ui: &mut egui::Ui, k: &str, v: &str, col: Color32) {
     ui.vertical(|ui| {
-        ui.label(RichText::new(k).size(9.0).color(TEXT_MUTED));
-        ui.label(RichText::new(v).strong().monospace().size(10.8).color(col));
+        ui.add(
+            egui::Label::new(RichText::new(k).size(9.2).color(TEXT_MUTED))
+                .wrap_mode(egui::TextWrapMode::Extend),
+        );
+        ui.add(
+            egui::Label::new(RichText::new(v).strong().monospace().size(10.8).color(col))
+                .wrap_mode(egui::TextWrapMode::Extend),
+        );
     });
 }

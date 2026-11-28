@@ -37,9 +37,11 @@ pub fn render_hardware_tab(
     let cpu = &det.cpu;
     collapsible_hw_card(app, ui, "cpu", "Processor", &cpu.name, &cpu.provider, |ui| {
         let cols = if compact { 2 } else { 4 };
+        let col_w = ((ui.available_width() - ((cols as f32 - 1.0) * 12.0)) / cols as f32).max(115.0);
         egui::Grid::new("rm_hw_cpu_grid")
             .num_columns(cols)
-            .spacing(Vec2::new(10.0, 5.0))
+            .min_col_width(col_w)
+            .spacing(Vec2::new(12.0, 8.0))
             .show(ui, |ui| {
                 stat_cell(
                     ui,
@@ -130,9 +132,11 @@ pub fn render_hardware_tab(
     };
     collapsible_hw_card(app, ui, "memory", "System Memory", &mem_sub, &mem.provider, |ui| {
         let cols = if compact { 2 } else { 4 };
+        let col_w = ((ui.available_width() - ((cols as f32 - 1.0) * 12.0)) / cols as f32).max(115.0);
         egui::Grid::new("rm_hw_mem_grid")
             .num_columns(cols)
-            .spacing(Vec2::new(10.0, 5.0))
+            .min_col_width(col_w)
+            .spacing(Vec2::new(12.0, 8.0))
             .show(ui, |ui| {
                 stat_cell(
                     ui,
@@ -242,9 +246,11 @@ pub fn render_hardware_tab(
     let net_title = if net.adapter.is_empty() { "No active adapter" } else { &net.adapter };
     collapsible_hw_card(app, ui, "network", "Network", net_title, &net.connection_type, |ui| {
         let cols = if compact { 2 } else { 4 };
+        let col_w = ((ui.available_width() - ((cols as f32 - 1.0) * 12.0)) / cols as f32).max(115.0);
         egui::Grid::new("rm_hw_net_grid")
             .num_columns(cols)
-            .spacing(Vec2::new(10.0, 5.0))
+            .min_col_width(col_w)
+            .spacing(Vec2::new(12.0, 8.0))
             .show(ui, |ui| {
                 stat_cell(
                     ui,
@@ -288,6 +294,7 @@ fn render_gpu_card(
     let collapsed = app.rm_collapsed_hw.contains(&key);
 
     card_frame_soft().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             let arrow = if collapsed { "▸" } else { "▾" };
             if ui.small_button(arrow).clicked() {
@@ -325,10 +332,12 @@ fn render_gpu_card(
         }
         ui.add_space(5.0);
 
-        let cols = if compact { 2 } else { 5 };
+        let cols = if compact { 2 } else { 4 };
+        let col_w = ((ui.available_width() - ((cols as f32 - 1.0) * 12.0)) / cols as f32).max(115.0);
         egui::Grid::new(("rm_gpu_metrics", gpu.index))
             .num_columns(cols)
-            .spacing(Vec2::new(10.0, 5.0))
+            .min_col_width(col_w)
+            .spacing(Vec2::new(12.0, 8.0))
             .show(ui, |ui| {
                 stat_cell(
                     ui,
@@ -359,7 +368,8 @@ fn render_gpu_card(
                     &gpu.core_clock_mhz.map(|c| format!("{c} MHz")).unwrap_or_else(|| "Unavailable".into()),
                     if gpu.core_clock_mhz.is_some() { ACCENT_CYAN } else { TEXT_MUTED },
                 );
-                if compact { ui.end_row(); }
+                ui.end_row();
+
                 stat_cell(
                     ui,
                     "Fan Speed",
@@ -371,21 +381,19 @@ fn render_gpu_card(
                     },
                     if gpu.fan_pct.is_some() || gpu.fan_rpm.is_some() { TEXT_PRIMARY } else { TEXT_MUTED },
                 );
-                ui.end_row();
-
                 stat_cell(
                     ui,
                     "Memory Clock",
                     &gpu.mem_clock_mhz.map(|c| format!("{c} MHz")).unwrap_or_else(|| "Unavailable".into()),
                     if gpu.mem_clock_mhz.is_some() { TEXT_PRIMARY } else { TEXT_MUTED },
                 );
+                if compact { ui.end_row(); }
                 stat_cell(
                     ui,
                     "Hotspot Temp",
                     &fmt_temp_opt(gpu.hotspot_temp_c, &mon.temp_unit),
                     temp_color(gpu.hotspot_temp_c),
                 );
-                if compact { ui.end_row(); }
                 stat_cell(
                     ui,
                     "Video Enc / Dec",
@@ -395,13 +403,14 @@ fn render_gpu_card(
                     },
                     if gpu.encoder_util_pct.is_some() { ACCENT_CYAN } else { TEXT_MUTED },
                 );
+                ui.end_row();
+
                 stat_cell(
                     ui,
                     "Shared Memory",
                     &fmt_mem_mb_opt(gpu.shared_vram_used_mb, &mon.mem_unit),
                     if gpu.shared_vram_used_mb.is_some() { TEXT_PRIMARY } else { TEXT_MUTED },
                 );
-                if compact { ui.end_row(); }
                 let throt_str = match gpu.thermal_throttling {
                     Some(true) => "Throttling!",
                     Some(false) => "Normal",
@@ -503,6 +512,7 @@ fn collapsible_hw_card(
 ) {
     let collapsed = app.rm_collapsed_hw.contains(id_key);
     card_frame_soft().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             let arrow = if collapsed { "▸" } else { "▾" };
             if ui.small_button(arrow).clicked() {
@@ -527,7 +537,13 @@ fn collapsible_hw_card(
 
 fn stat_cell(ui: &mut egui::Ui, label: &str, value: &str, col: Color32) {
     ui.vertical(|ui| {
-        ui.label(RichText::new(label).size(9.0).color(TEXT_MUTED));
-        ui.label(RichText::new(value).strong().monospace().size(10.8).color(col));
+        ui.add(
+            egui::Label::new(RichText::new(label).size(9.2).color(TEXT_MUTED))
+                .wrap_mode(egui::TextWrapMode::Extend),
+        );
+        ui.add(
+            egui::Label::new(RichText::new(value).strong().monospace().size(10.8).color(col))
+                .wrap_mode(egui::TextWrapMode::Extend),
+        );
     });
 }
