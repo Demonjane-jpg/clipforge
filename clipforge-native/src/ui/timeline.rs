@@ -143,11 +143,14 @@ pub fn render_timeline_panel(app: &mut ClipForgeApp, ui: &mut egui::Ui) {
                 if let Some(m) = media {
                     if !m.waveform_peaks.is_empty() && m.duration_sec > 0.05 {
                         let peaks = &m.waveform_peaks;
-                        let s_ratio = (s.in_sec / m.duration_sec).clamp(0.0, 1.0);
-                        let e_ratio = (s.out_sec / m.duration_sec).clamp(s_ratio + 0.01, 1.0);
-                        let s_idx = (s_ratio * peaks.len() as f64).floor() as usize;
-                        let e_idx = ((e_ratio * peaks.len() as f64).ceil() as usize).clamp(s_idx + 1, peaks.len());
-                        let slice = &peaks[s_idx.min(peaks.len().saturating_sub(1))..e_idx];
+                        let s_ratio = (s.in_sec / m.duration_sec).clamp(0.0, 0.99);
+                        let e_min = (s_ratio + 0.01).min(1.0);
+                        let e_ratio = (s.out_sec / m.duration_sec).clamp(e_min, 1.0);
+                        let max_start = peaks.len().saturating_sub(1);
+                        let s_idx = ((s_ratio * peaks.len() as f64).floor() as usize).min(max_start);
+                        let e_min_idx = (s_idx + 1).min(peaks.len());
+                        let e_idx = ((e_ratio * peaks.len() as f64).ceil() as usize).clamp(e_min_idx, peaks.len());
+                        let slice = &peaks[s_idx..e_idx];
                         let wf_h = 22.0_f32;
                         let bar_w = (clip_rect.width() / (slice.len().max(1) as f32)).max(2.0);
                         let mut bx = clip_rect.left() + 4.0;
@@ -226,7 +229,9 @@ pub fn render_timeline_panel(app: &mut ClipForgeApp, ui: &mut egui::Ui) {
                     let entry = app
                         .timeline_drag_trim
                         .get_or_insert_with(|| (s.clip_id.clone(), false, s.out_sec, s.out_sec));
-                    entry.3 = (entry.3 + dsec).clamp(s.in_sec + 0.1, max_media_dur);
+                    let min_out = s.in_sec + 0.1;
+                    let max_out = max_media_dur.max(min_out);
+                    entry.3 = (entry.3 + dsec).clamp(min_out, max_out);
                 } else if r_resp.drag_stopped() {
                     if let Some((cid, false, orig, cur)) = app.timeline_drag_trim.take() {
                         if (cur - orig).abs() > 0.02 {

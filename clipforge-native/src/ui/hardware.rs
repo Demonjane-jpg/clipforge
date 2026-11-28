@@ -236,9 +236,9 @@ pub fn render_hardware_overlays(
 
 fn render_floating_overlay(app: &mut ClipForgeApp, ctx: &egui::Context) {
     let screen = ctx.screen_rect();
-    let def_w = (screen.width() - 60.0).clamp(640.0, 920.0);
-    let def_h = (screen.height() - 90.0).clamp(480.0, 680.0);
-    let def_pos = Pos2::new((screen.right() - def_w - 24.0).max(16.0), 54.0);
+    let def_w = (screen.width() - 48.0).clamp(660.0, 960.0);
+    let def_h = (screen.height() - 80.0).clamp(500.0, 700.0);
+    let def_pos = Pos2::new((screen.right() - def_w - 20.0).max(16.0), 52.0);
 
     egui::Window::new("ClipForge Resource Manager")
         .id(egui::Id::new("clipforge_resource_manager_floating"))
@@ -252,12 +252,14 @@ fn render_floating_overlay(app: &mut ClipForgeApp, ctx: &egui::Context) {
         .frame(
             Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(13, 17, 27, 253))
-                .stroke(Stroke::new(1.2, Color32::from_rgb(56, 72, 108)))
+                .stroke(Stroke::new(1.2_f32, Color32::from_rgb(56, 72, 108)))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::same(12)),
         )
         .show(ctx, |ui| {
-            resource_manager::render_resource_manager_contents(app, ui, false);
+            ui.vertical(|ui| {
+                resource_manager::render_resource_manager_contents(app, ui, false);
+            });
         });
 }
 
@@ -268,20 +270,23 @@ fn render_expanded_dashboard(app: &mut ClipForgeApp, ctx: &egui::Context) {
         Pos2::new(screen.left() + pad, screen.top() + 52.0),
         Pos2::new(screen.right() - pad, screen.bottom() - pad),
     );
+    // Use Order::Middle so modals (Model Library, Director, etc.) can open cleanly above Expanded mode
     egui::Area::new(egui::Id::new("clipforge_resource_manager_expanded"))
-        .order(Order::Foreground)
+        .order(Order::Middle)
         .fixed_pos(rect.min)
         .show(ctx, |ui| {
             ui.set_min_size(rect.size());
             ui.set_max_size(rect.size());
             Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(12, 16, 26, 254))
-                .stroke(Stroke::new(1.2, Color32::from_rgb(56, 72, 108)))
+                .stroke(Stroke::new(1.2_f32, Color32::from_rgb(56, 72, 108)))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
-                    ui.set_min_size(rect.size() - Vec2::splat(28.0));
-                    resource_manager::render_resource_manager_contents(app, ui, false);
+                    ui.vertical(|ui| {
+                        ui.set_min_size(rect.size() - Vec2::splat(28.0));
+                        resource_manager::render_resource_manager_contents(app, ui, false);
+                    });
                 });
         });
 }

@@ -87,24 +87,32 @@ pub fn paint_multi_graph(
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 7.0, BG_ROOT);
-    p.rect_stroke(rect, 7.0, Stroke::new(1.0, BORDER_SUBTLE), egui::StrokeKind::Inside);
+    p.rect_stroke(rect, 7.0, Stroke::new(1.0_f32, BORDER_SUBTLE), egui::StrokeKind::Inside);
 
     for frac in [0.25_f32, 0.5, 0.75] {
         let y = rect.bottom() - rect.height() * frac;
         p.line_segment(
             [Pos2::new(rect.left() + 2.0, y), Pos2::new(rect.right() - 2.0, y)],
-            Stroke::new(0.6, Color32::from_rgba_unmultiplied(70, 84, 112, 70)),
+            Stroke::new(0.6_f32, Color32::from_rgba_unmultiplied(70, 84, 112, 70)),
         );
     }
 
     let inner = rect.shrink2(Vec2::new(6.0, 6.0));
     let mut any_line = false;
     for (vals, col, max_val) in series {
-        if vals.len() < 2 {
+        if vals.is_empty() {
+            continue;
+        }
+        let denom = max_val.max(1.0);
+        if vals.len() == 1 {
+            if let Some(v) = vals[0] {
+                let y = inner.bottom() - (v.clamp(0.0, denom) / denom) * inner.height();
+                p.circle_filled(Pos2::new(inner.right() - 2.0, y), 2.5, *col);
+                any_line = true;
+            }
             continue;
         }
         let n = vals.len();
-        let denom = max_val.max(1.0);
         let mut seg: Vec<Pos2> = Vec::new();
         for (i, opt_v) in vals.iter().enumerate() {
             if let Some(v) = opt_v {
@@ -113,7 +121,7 @@ pub fn paint_multi_graph(
                 seg.push(Pos2::new(x, y));
             } else {
                 if seg.len() >= 2 {
-                    p.add(Shape::line(std::mem::take(&mut seg), Stroke::new(1.8, *col)));
+                    p.add(Shape::line(std::mem::take(&mut seg), Stroke::new(1.8_f32, *col)));
                     any_line = true;
                 } else {
                     seg.clear();
@@ -121,7 +129,10 @@ pub fn paint_multi_graph(
             }
         }
         if seg.len() >= 2 {
-            p.add(Shape::line(seg, Stroke::new(1.8, *col)));
+            p.add(Shape::line(seg, Stroke::new(1.8_f32, *col)));
+            any_line = true;
+        } else if seg.len() == 1 {
+            p.circle_filled(seg[0], 2.5, *col);
             any_line = true;
         }
     }
@@ -234,7 +245,7 @@ pub fn render_resource_manager_contents(app: &mut ClipForgeApp, ui: &mut egui::U
             {
                 pending.push(ApiCommand::UpdateMonitoringSettings(json!({ "paused": !mon.paused })));
             }
-            if !is_docked {
+            if !is_docked || app.rm_pinned {
                 let pin_btn = egui::Button::new(RichText::new(if app.rm_pinned { "📌" } else { "📍" }).size(11.0))
                     .fill(if app.rm_pinned { ACCENT_BLUE } else { BG_ELEVATED });
                 if ui
@@ -299,67 +310,102 @@ pub fn render_resource_manager_contents(app: &mut ClipForgeApp, ui: &mut egui::U
             }
         });
         ui.add_space(5.0);
+        let docked_w = (ui.available_width() - 12.0).max(240.0);
         egui::ScrollArea::vertical()
             .id_salt("rm_docked_body_scroll")
-            .max_height((body_h - 46.0).max(150.0))
+            .max_height((body_h - 48.0).max(150.0))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                render_active_tab(app, ui, &hw, true, &mut pending);
+                ui.vertical(|ui| {
+                    ui.set_width(docked_w);
+                    render_active_tab(app, ui, &hw, true, &mut pending);
+                });
             });
     } else {
-        ui.allocate_ui(Vec2::new(ui.available_width(), body_h), |ui| {
-            ui.horizontal_top(|ui| {
-                // Left Vertical Navigation Rail (168px wide)
-                Frame::new()
-                    .fill(BG_ROOT)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(6))
-                    .show(ui, |ui| {
-                        ui.set_width(158.0);
-                        ui.set_min_height((body_h - 14.0).max(160.0));
-                        for (idx, lbl) in TAB_LABELS.iter().enumerate() {
-                            let active = app.hardware_tab == idx;
-                            let suffix = match idx {
-                                2 if hw.ai_summary.loaded_models > 0 => format!(" ({})", hw.ai_summary.loaded_models),
-                                3 if hw.ai_summary.active_jobs + hw.ai_summary.queued_jobs > 0 => {
-                                    format!(" ({})", hw.ai_summary.active_jobs + hw.ai_summary.queued_jobs)
-                                }
-                                4 if hw.compat_warning_count > 0 => format!(" ({}⚠)", hw.compat_warning_count),
-                                _ => String::new(),
-                            };
-                            let text = format!("{lbl}{suffix}");
-                            let btn = egui::Button::new(
-                                RichText::new(text)
-                                    .size(11.0)
-                                    .strong()
-                                    .color(if active { Color32::WHITE } else { TEXT_PRIMARY }),
-                            )
-                            .min_size(Vec2::new(152.0, 28.0))
-                            .fill(if active { ACCENT_BLUE } else { Color32::TRANSPARENT })
-                            .corner_radius(CornerRadius::same(6));
-                            if ui.add(btn).clicked() {
-                                app.hardware_tab = idx;
-                                pending.push(ApiCommand::RefreshResources {
-                                    range: app.rm_graph_range.clone(),
+        let total_w = ui.available_width().max(560.0);
+        let rail_w = 166.0_f32;
+        let gap = 10.0_f32;
+        let content_w = (total_w - rail_w - gap).max(360.0);
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(total_w, body_h),
+            Layout::left_to_right(Align::TOP),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+
+                // Left Vertical Navigation Rail (explicit top-down layout so tabs stack vertically!)
+                ui.allocate_ui_with_layout(
+                    Vec2::new(rail_w, body_h),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        Frame::new()
+                            .fill(BG_ROOT)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(6))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width(rail_w - 14.0);
+                                    ui.set_min_height((body_h - 14.0).max(160.0));
+                                    for (idx, lbl) in TAB_LABELS.iter().enumerate() {
+                                        let active = app.hardware_tab == idx;
+                                        let suffix = match idx {
+                                            2 if hw.ai_summary.loaded_models > 0 => {
+                                                format!(" ({})", hw.ai_summary.loaded_models)
+                                            }
+                                            3 if hw.ai_summary.active_jobs + hw.ai_summary.queued_jobs > 0 => {
+                                                format!(
+                                                    " ({})",
+                                                    hw.ai_summary.active_jobs + hw.ai_summary.queued_jobs
+                                                )
+                                            }
+                                            4 if hw.compat_warning_count > 0 => {
+                                                format!(" ({}⚠)", hw.compat_warning_count)
+                                            }
+                                            _ => String::new(),
+                                        };
+                                        let text = format!("{lbl}{suffix}");
+                                        let btn = egui::Button::new(
+                                            RichText::new(text)
+                                                .size(11.0)
+                                                .strong()
+                                                .color(if active { Color32::WHITE } else { TEXT_PRIMARY }),
+                                        )
+                                        .min_size(Vec2::new(rail_w - 16.0, 29.0))
+                                        .fill(if active { ACCENT_BLUE } else { Color32::TRANSPARENT })
+                                        .corner_radius(CornerRadius::same(6));
+                                        if ui.add(btn).clicked() {
+                                            app.hardware_tab = idx;
+                                            pending.push(ApiCommand::RefreshResources {
+                                                range: app.rm_graph_range.clone(),
+                                            });
+                                        }
+                                        ui.add_space(3.0);
+                                    }
                                 });
-                            }
-                            ui.add_space(2.0);
-                        }
-                    });
+                            });
+                    },
+                );
 
-                ui.add_space(6.0);
-
-                // Scrollable Tab Content Area
-                egui::ScrollArea::vertical()
-                    .id_salt(("rm_main_tab_scroll", app.hardware_tab))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_min_width((ui.available_width() - 8.0).max(320.0));
-                        render_active_tab(app, ui, &hw, false, &mut pending);
-                    });
-            });
-        });
+                // Right Scrollable Tab Content Area (explicit top-down layout so all cards stack vertically!)
+                ui.allocate_ui_with_layout(
+                    Vec2::new(content_w, body_h),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt(("rm_main_tab_scroll", app.hardware_tab))
+                            .max_height(body_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width((content_w - 14.0).max(340.0));
+                                    render_active_tab(app, ui, &hw, false, &mut pending);
+                                });
+                            });
+                    },
+                );
+            },
+        );
     }
 
     // 4. Footer Status Bar

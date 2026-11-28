@@ -349,11 +349,14 @@ pub fn render_studio_tab(app: &mut ClipForgeApp, ui: &mut egui::Ui, ctx: &egui::
                                 filename: r.filename.clone(),
                             });
                         }
-                    } else if ui.small_button(&r.filename[..r.filename.len().min(8)]).clicked() {
-                        app.ref1 = Some(RefAttachment {
-                            path: r.image_path.clone(),
-                            filename: r.filename.clone(),
-                        });
+                    } else {
+                        let short_fn: String = r.filename.chars().take(8).collect();
+                        if ui.small_button(short_fn).clicked() {
+                            app.ref1 = Some(RefAttachment {
+                                path: r.image_path.clone(),
+                                filename: r.filename.clone(),
+                            });
+                        }
                     }
                 }
             });
@@ -822,7 +825,8 @@ pub fn render_studio_tab(app: &mut ClipForgeApp, ui: &mut egui::Ui, ctx: &egui::
                                             app.open_lightbox(item.clone());
                                         }
                                     } else {
-                                        if ui.button(&item.filename[..item.filename.len().min(16)]).clicked() {
+                                        let short_fn: String = item.filename.chars().take(16).collect();
+                                        if ui.button(short_fn).clicked() {
                                             app.open_lightbox(item.clone());
                                         }
                                     }

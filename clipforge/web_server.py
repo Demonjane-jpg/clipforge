@@ -1653,7 +1653,8 @@ async def api_talking_friend_video(req: TalkVideoRequest) -> dict[str, Any]:
                     on_prompt_id=_pid,
                     cancel_event=job.cancel_event,
                 )
-                mux_out = gen_dir / f"talk_{member['name'].lower()[:12]}_{uuid.uuid4().hex[:6]}.mp4"
+                safe_cast = _SAFE_STEM_RE.sub("_", str(member.get("name") or "cast").lower()).strip("._-")[:12] or "cast"
+                mux_out = gen_dir / f"talk_{safe_cast}_{uuid.uuid4().hex[:6]}.mp4"
                 subprocess.run(
                     [
                         "ffmpeg", "-y", "-hide_banner",
@@ -1667,6 +1668,7 @@ async def api_talking_friend_video(req: TalkVideoRequest) -> dict[str, Any]:
                     capture_output=True,
                     text=True,
                     check=True,
+                    **({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}),
                 )
                 final_video_path = mux_out
                 engine_used = f"{fallback_model}+f5tts_mux"

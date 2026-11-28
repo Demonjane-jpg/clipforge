@@ -76,11 +76,17 @@ fn reveal_in_os(path: &str) {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        let escaped = path.replace('"', "");
         let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{path}"))
+            .raw_arg(format!("/select,\"{escaped}\""))
             .spawn();
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         if let Some(parent) = std::path::Path::new(path).parent() {
             let _ = std::process::Command::new("xdg-open").arg(parent).spawn();

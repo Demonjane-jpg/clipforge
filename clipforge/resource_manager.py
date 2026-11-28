@@ -93,7 +93,9 @@ def sanitize_diagnostic_text(text: str) -> str:
     user_name = os.environ.get("USERNAME") or os.environ.get("USER") or ""
     if user_name and len(user_name) >= 3:
         s = re.sub(rf"([\\/])(?:Users|home)([\\/]){re.escape(user_name)}(?=[\\/]|$)", r"\1Users\2<USER>", s, flags=re.IGNORECASE)
-    # Redact bearer tokens / hex keys / CivitAI keys
+    # Redact Authorization Bearer headers, HuggingFace hf_ tokens, and token/api_key/secret pairs
+    s = re.sub(r"(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9_\-\.]{8,}", r"\1<REDACTED>", s)
+    s = re.sub(r"\bhf_[A-Za-z0-9]{16,}\b", "<REDACTED_HF_TOKEN>", s)
     s = re.sub(r"(?i)(token|api[_-]?key|authorization|secret)\s*[:=]\s*['\"]?[A-Za-z0-9_\-\.]{12,}['\"]?", r"\1=<REDACTED>", s)
     return s
 
@@ -108,7 +110,11 @@ def sanitize_diagnostic_obj(obj: Any) -> Any:
         out: dict[str, Any] = {}
         for k, v in obj.items():
             kl = str(k).lower()
-            if kl in ("prompt", "raw_prompt", "neg_prompt", "negative_prompt", "api_key", "token", "session_token"):
+            if (
+                kl in ("prompt", "raw_prompt", "neg_prompt", "negative_prompt", "api_key", "token", "session_token")
+                or kl.endswith("_api_key")
+                or kl.endswith("_token")
+            ):
                 out[k] = "<REDACTED>"
             else:
                 out[k] = sanitize_diagnostic_obj(v)
@@ -157,8 +163,7 @@ class ResourceManager:
         # Track last-used timestamp per model_id in this session
         self._model_last_used: dict[str, float] = {}
         self._model_load_time_sec: dict[str, float] = {}
-
-        self.log_event("info", "system", "ClipForge Resource Manager initialized")
+        self._events_workspace: Path | None = None
 
     @property
     def events_file(self) -> Path:
@@ -166,19 +171,25 @@ class ResourceManager:
 
     def _ensure_events_loaded(self) -> None:
         with self._lock:
-            if self._events_loaded:
+            ws = self._hw.workspace_dir
+            if self._events_loaded and self._events_workspace == ws:
                 return
             self._events_loaded = True
+            self._events_workspace = ws
+            loaded: list[dict[str, Any]] = []
             if self.events_file.exists():
                 try:
                     raw = json.loads(self.events_file.read_text(encoding="utf-8"))
                     if isinstance(raw, list):
-                        existing = list(self._events)
-                        self._events = (existing + raw)[:_MAX_EVENTS]
+                        loaded = raw
                 except Exception:
                     pass
+            seen_ids = {e.get("id") for e in self._events if isinstance(e, dict)}
+            merged = list(self._events) + [e for e in loaded if isinstance(e, dict) and e.get("id") not in seen_ids]
+            self._events = merged[:_MAX_EVENTS]
 
     def log_event(self, level: str, category: str, message: str, *, dedupe_key: str | None = None, cooldown_sec: float = 0.0) -> None:
+        self._ensure_events_loaded()
         now = time.time()
         with self._lock:
             if dedupe_key and cooldown_sec > 0:
@@ -469,13 +480,31 @@ class ResourceManager:
             )
 
         # 2. ClipForge built-in MODEL_SPECS
+        custom_root: Path | None = None
+        try:
+            from .download_center import download_center
+
+            custom_root = download_center.get_custom_destination()
+        except Exception:
+            pass
         for mid, spec in MODEL_SPECS.items():
             info = avail.get(mid, {})
             ready = bool(info.get("ready"))
             files = spec.get("files") or []
-            primary_fn = str(files[0].get("filename") or "") if files else ""
-            primary_sub = str(files[0].get("subdir") or "") if files else ""
-            file_path = str(COMFYUI_DIR / "models" / primary_sub / primary_fn) if (primary_fn and primary_sub) else str(COMFYUI_DIR / "models")
+            local_rel = str(files[0].get("local_rel") or "") if files else ""
+            primary_fn = Path(local_rel).name if local_rel else str(files[0].get("filename") or "") if files else ""
+            file_path = str(COMFYUI_DIR / "models")
+            if local_rel:
+                cand_default = COMFYUI_DIR / local_rel
+                cand_custom = (custom_root / local_rel) if custom_root is not None else None
+                if cand_custom is not None and cand_custom.exists():
+                    file_path = str(cand_custom.parent)
+                elif cand_default.exists():
+                    file_path = str(cand_default.parent)
+                elif cand_custom is not None:
+                    file_path = str(cand_custom.parent)
+                else:
+                    file_path = str(cand_default.parent)
             disk_gb = round(sum(float(f["size_gb"]) for f in files), 2)
             est_vram_gb, _est_ram = _MODEL_VRAM_ESTIMATES.get(mid, (max(4.0, round(disk_gb * 0.75, 1)), 16.0))
             quant, prec = _infer_quant_precision(primary_fn)
@@ -823,15 +852,24 @@ class ResourceManager:
                         ("PeakPagefileUsage", ctypes.c_size_t),
                     ]
 
-                h = ctypes.windll.kernel32.OpenProcess(0x0400 | 0x0010, False, int(pid))
+                k32 = ctypes.windll.kernel32
+                psapi = ctypes.windll.psapi
+                k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+                k32.OpenProcess.restype = ctypes.c_void_p
+                k32.CloseHandle.argtypes = [ctypes.c_void_p]
+                k32.CloseHandle.restype = ctypes.c_int
+                psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+                psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+
+                h = k32.OpenProcess(0x0400 | 0x0010, 0, int(pid))
                 if h:
                     try:
                         pmc = _ProcMemCounters()
                         pmc.cb = ctypes.sizeof(_ProcMemCounters)
-                        if ctypes.windll.psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+                        if psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
                             return round(pmc.WorkingSetSize / (1024.0 * 1024.0), 1)
                     finally:
-                        ctypes.windll.kernel32.CloseHandle(h)
+                        k32.CloseHandle(h)
             except Exception:
                 return None
         return None
@@ -931,12 +969,15 @@ class ResourceManager:
                     "d['xpu']=bool(hasattr(torch,'xpu') and torch.xpu.is_available()); "
                     "print(json.dumps(d))"
                 )
+                from .platform_utils import clean_pyinstaller_env
+
                 r = subprocess.run(
                     [str(comfy_py), "-c", code],
                     capture_output=True,
                     text=True,
                     timeout=5.0,
                     check=False,
+                    env=clean_pyinstaller_env(),
                     **_no_window_kwargs(),
                 )
                 if r.returncode == 0 and r.stdout.strip():
@@ -1275,8 +1316,6 @@ class ResourceManager:
                     "action_label": "Unload Inactive Models",
                 }
             )
-            if sev == "critical":
-                self._hw.record_stat_event("oom")
             self.log_event("warning", "memory", f"Elevated VRAM usage detected ({vram_pct:.0f}%)", dedupe_key="warn_vram", cooldown_sec=mon.warn_cooldown_sec)
 
         if ram_pct is not None and ram_pct >= mon.warn_ram_pct:

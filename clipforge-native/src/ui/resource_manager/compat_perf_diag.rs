@@ -23,9 +23,10 @@ pub fn render_compatibility_tab(
         ui.label(RichText::new("Acceleration Backends").strong().size(11.8).color(Color32::WHITE));
         ui.add_space(4.0);
         let cols = if compact { 1 } else { 2 };
+        let cell_w = ((ui.available_width() - if cols > 1 { 16.0 } else { 0.0 }) / cols as f32).max(200.0);
         egui::Grid::new("rm_backends_grid")
             .num_columns(cols)
-            .spacing(Vec2::new(14.0, 4.0))
+            .spacing(Vec2::new(12.0, 6.0))
             .show(ui, |ui| {
                 for (i, b) in hw.backends.iter().enumerate() {
                     let col = match b.status.as_str() {
@@ -33,11 +34,14 @@ pub fn render_compatibility_tab(
                         "Not installed" | "CPU Only" | "Not detected" => ACCENT_AMBER,
                         _ => TEXT_MUTED,
                     };
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&b.name).strong().size(10.2).color(TEXT_PRIMARY));
-                        badge(ui, &b.status, col);
+                    ui.vertical(|ui| {
+                        ui.set_width(cell_w);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(&b.name).strong().size(10.2).color(TEXT_PRIMARY));
+                            badge(ui, &b.status, col);
+                        });
                         if !b.detail.is_empty() {
-                            ui.label(RichText::new(truncate_str(&b.detail, 26)).size(9.4).color(TEXT_MUTED));
+                            ui.label(RichText::new(truncate_str(&b.detail, 42)).size(9.2).color(TEXT_MUTED));
                         }
                     });
                     if (i + 1) % cols == 0 {
@@ -167,16 +171,17 @@ pub fn render_compatibility_tab(
         if hw.compat_warning_count > 0 {
             badge(ui, &format!("{} Warnings", hw.compat_warning_count), ACCENT_RED);
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            for (k, lbl) in [("warn", "Warnings"), ("video", "Video"), ("image", "Image"), ("all", "All")] {
-                let act = app.hw_compat_filter == k;
-                let b = egui::Button::new(RichText::new(lbl).size(9.5))
-                    .fill(if act { ACCENT_BLUE } else { BG_ELEVATED });
-                if ui.add(b).clicked() {
-                    app.hw_compat_filter = k.into();
-                }
+    });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        for (k, lbl) in [("all", "All"), ("image", "Image"), ("video", "Video"), ("warn", "Warnings")] {
+            let act = app.hw_compat_filter == k;
+            let b = egui::Button::new(RichText::new(lbl).size(9.5))
+                .fill(if act { ACCENT_BLUE } else { BG_ELEVATED });
+            if ui.add(b).clicked() {
+                app.hw_compat_filter = k.into();
             }
-        });
+        }
     });
     ui.add_space(4.0);
 
@@ -473,10 +478,26 @@ pub fn render_diagnostics_tab(
 
     // 1. Historical Resource Graph
     card_frame_soft().show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             ui.label(RichText::new("Generation Resource History").strong().size(11.8).color(Color32::WHITE));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                for rk in ["session", "24h", "1h", "15m", "5m", "60s"] {
+            if !compact {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for rk in ["session", "24h", "1h", "15m", "5m", "60s"] {
+                        let act = app.rm_graph_range == rk;
+                        let b = egui::Button::new(RichText::new(rk).size(9.5))
+                            .fill(if act { ACCENT_BLUE } else { BG_ELEVATED });
+                        if ui.add(b).clicked() {
+                            app.rm_graph_range = rk.into();
+                            pending.push(ApiCommand::RefreshResources { range: rk.into() });
+                        }
+                    }
+                });
+            }
+        });
+        if compact {
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                for rk in ["60s", "5m", "15m", "1h", "24h", "session"] {
                     let act = app.rm_graph_range == rk;
                     let b = egui::Button::new(RichText::new(rk).size(9.5))
                         .fill(if act { ACCENT_BLUE } else { BG_ELEVATED });
@@ -486,17 +507,21 @@ pub fn render_diagnostics_tab(
                     }
                 }
             });
-        });
+        }
         ui.add_space(4.0);
         let s = &hw.history_window.series;
+        let gpu_s = if s.gpu_util.len() >= 2 { &s.gpu_util } else { &hw.history.gpu_util };
+        let vram_s = if s.vram_pct.len() >= 2 { &s.vram_pct } else { &hw.history.vram_pct };
+        let cpu_s = if s.cpu_util.len() >= 2 { &s.cpu_util } else { &hw.history.cpu_util };
+        let ram_s = if s.ram_pct.len() >= 2 { &s.ram_pct } else { &hw.history.ram_pct };
         paint_multi_graph(
             ui,
             125.0,
             &[
-                (&s.gpu_util, ACCENT_CYAN, 100.0),
-                (&s.vram_pct, ACCENT_PURPLE, 100.0),
-                (&s.cpu_util, ACCENT_AMBER, 100.0),
-                (&s.ram_pct, ACCENT_GREEN, 100.0),
+                (gpu_s, ACCENT_CYAN, 100.0),
+                (vram_s, ACCENT_PURPLE, 100.0),
+                (cpu_s, ACCENT_AMBER, 100.0),
+                (ram_s, ACCENT_GREEN, 100.0),
             ],
         );
     });
@@ -533,19 +558,12 @@ pub fn render_diagnostics_tab(
 
     // 3. Diagnostic Tools & Privacy-Sanitized Exports
     card_frame_soft().show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Diagnostic Tools & Sanitized Export").strong().size(11.5).color(Color32::WHITE));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("Clear History").clicked() {
-                    pending.push(ApiCommand::ClearResourceHistory);
-                }
-                if ui.add(primary_button("🩺 Run Full Diagnostics")).clicked() {
-                    pending.push(ApiCommand::RunDiagnostics);
-                }
-            });
-        });
+        ui.label(RichText::new("Diagnostic Tools & Sanitized Export").strong().size(11.5).color(Color32::WHITE));
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
+            if ui.add(primary_button("🩺 Run Full Diagnostics")).clicked() {
+                pending.push(ApiCommand::RunDiagnostics);
+            }
             if ui.small_button("📄 Export TXT").clicked() {
                 pending.push(ApiCommand::ExportDiagnostics { format: "txt".into(), range: app.rm_graph_range.clone() });
             }
@@ -569,6 +587,9 @@ pub fn render_diagnostics_tab(
                     s.platform
                 );
                 ui.ctx().copy_text(txt);
+            }
+            if ui.small_button("Clear History").clicked() {
+                pending.push(ApiCommand::ClearResourceHistory);
             }
         });
         ui.label(

@@ -169,8 +169,8 @@ _NVML_ARCH_NAMES: dict[int, str] = {
     5: "Volta",
     6: "Turing",
     7: "Ampere",
-    9: "Ada Lovelace",
-    8: "Hopper",
+    8: "Ada Lovelace",
+    9: "Hopper",
     10: "Blackwell",
 }
 
@@ -505,31 +505,36 @@ class _NvidiaProvider:
             return out
         lib = self._lib
         for h, _nm, _arch in self._handles:
-            for fn_name, struct_cls in (
-                ("nvmlDeviceGetComputeRunningProcesses_v3", _NvmlProcessInfoV2),
-                ("nvmlDeviceGetComputeRunningProcesses_v2", _NvmlProcessInfoV2),
-                ("nvmlDeviceGetComputeRunningProcesses", _NvmlProcessInfoV1),
-                ("nvmlDeviceGetGraphicsRunningProcesses_v3", _NvmlProcessInfoV2),
-                ("nvmlDeviceGetGraphicsRunningProcesses", _NvmlProcessInfoV1),
+            for group in (
+                (
+                    ("nvmlDeviceGetComputeRunningProcesses_v3", _NvmlProcessInfoV2),
+                    ("nvmlDeviceGetComputeRunningProcesses_v2", _NvmlProcessInfoV2),
+                    ("nvmlDeviceGetComputeRunningProcesses", _NvmlProcessInfoV1),
+                ),
+                (
+                    ("nvmlDeviceGetGraphicsRunningProcesses_v3", _NvmlProcessInfoV2),
+                    ("nvmlDeviceGetGraphicsRunningProcesses", _NvmlProcessInfoV1),
+                ),
             ):
-                fn = getattr(lib, fn_name, None)
-                if not fn:
-                    continue
-                try:
-                    cnt = ctypes.c_uint(64)
-                    arr = (struct_cls * 64)()
-                    rc = fn(h, ctypes.byref(cnt), arr)
-                    if rc == 0:
-                        for i in range(min(int(cnt.value), 64)):
-                            pid = int(arr[i].pid)
-                            used = int(arr[i].usedGpuMemory)
-                            # NVML_VALUE_NOT_AVAILABLE is 0xFFFFFFFFFFFFFFFF
-                            if pid > 0 and 0 < used < (1 << 50):
-                                mb = round(used / (1024.0 * 1024.0), 1)
-                                out[pid] = max(out.get(pid, 0.0), mb)
-                        break
-                except Exception:
-                    continue
+                for fn_name, struct_cls in group:
+                    fn = getattr(lib, fn_name, None)
+                    if not fn:
+                        continue
+                    try:
+                        cnt = ctypes.c_uint(64)
+                        arr = (struct_cls * 64)()
+                        rc = fn(h, ctypes.byref(cnt), arr)
+                        if rc == 0:
+                            for i in range(min(int(cnt.value), 64)):
+                                pid = int(arr[i].pid)
+                                used = int(arr[i].usedGpuMemory)
+                                # NVML_VALUE_NOT_AVAILABLE is 0xFFFFFFFFFFFFFFFF
+                                if pid > 0 and 0 < used < (1 << 50):
+                                    mb = round(used / (1024.0 * 1024.0), 1)
+                                    out[pid] = max(out.get(pid, 0.0), mb)
+                            break
+                    except Exception:
+                        continue
         return out
 
     @staticmethod
@@ -1975,7 +1980,8 @@ class _CpuRamReader:
                     commit_total = st.ullTotalPageFile / gb
                     commit_used = max(0.0, (st.ullTotalPageFile - st.ullAvailPageFile) / gb)
                     swap_total = max(0.0, commit_total - total_gb)
-                    swap_used = max(0.0, commit_used - used_gb)
+                    # Only committed bytes beyond physical RAM must be backed by pagefile (never exceed swap_total)
+                    swap_used = min(swap_total, max(0.0, commit_used - total_gb))
                     base.update(
                         {
                             "used_gb": round(used_gb, 2),
@@ -2187,19 +2193,37 @@ class _CpuRamReader:
                         best_type = ""
                         best_oct = -1
                         row_sz = ctypes.sizeof(_MibIfRow)
-                        for i in range(min(num, 64)):
+                        _skip_tokens = (
+                            "lightweight filter",
+                            "wfp ",
+                            "qos packet scheduler",
+                            "wan miniport",
+                            "loopback",
+                            "kernel debug",
+                            "microsoft wi-fi direct",
+                            "bluetooth",
+                            "hyper-v",
+                            "virtual",
+                            "npcap",
+                            "filter-",
+                        )
+                        for i in range(min(num, 128)):
                             off = 4 + i * row_sz
                             if off + row_sz > buf_sz.value:
                                 break
                             row = _MibIfRow.from_buffer(buf, off)
                             # dwType: 6 = Ethernet, 71 = IEEE80211 Wi-Fi; dwOperStatus 4/5 = operational
                             if row.dwType in (6, 71) and row.dwOperStatus in (4, 5):
+                                descr = bytes(row.bDescr[: min(row.dwDescrLen, 255)]).decode("utf-8", errors="ignore").strip("\x00 ")
+                                dlow = descr.lower()
+                                if any(tok in dlow for tok in _skip_tokens):
+                                    continue
                                 rx_sum += int(row.dwInOctets)
                                 tx_sum += int(row.dwOutOctets)
                                 tot = int(row.dwInOctets) + int(row.dwOutOctets)
                                 if tot > best_oct:
                                     best_oct = tot
-                                    best_name = bytes(row.bDescr[: min(row.dwDescrLen, 255)]).decode("utf-8", errors="ignore").strip("\x00 ")
+                                    best_name = descr
                                     best_type = "Wi-Fi" if row.dwType == 71 else "Ethernet"
                         if best_oct >= 0:
                             rx_total, tx_total = rx_sum, tx_sum
@@ -2217,6 +2241,12 @@ class _CpuRamReader:
                 dt = now - prev[0]
                 d_rx = rx_total - prev[1]
                 d_tx = tx_total - prev[2]
+                if IS_WINDOWS:
+                    # Handle 32-bit MIB_IFROW dwInOctets / dwOutOctets wrap-around cleanly
+                    if d_rx < 0 and (-d_rx) > (1 << 30):
+                        d_rx = (rx_total - prev[1]) & 0xFFFFFFFF
+                    if d_tx < 0 and (-d_tx) > (1 << 30):
+                        d_tx = (tx_total - prev[2]) & 0xFFFFFFFF
                 if d_rx >= 0 and d_tx >= 0:
                     res["download_mbps"] = round(d_rx / (1024.0 * 1024.0) / dt, 2)
                     res["upload_mbps"] = round(d_tx / (1024.0 * 1024.0) / dt, 2)
@@ -2561,9 +2591,11 @@ class HardwareMonitor:
         self._hist_10s: list[dict[str, Any]] = []
         self._hist_5m: list[dict[str, Any]] = []
         self._per_gpu_history: dict[str, list[float | None]] = {}
-        self._last_10s_rollup_ts: float = 0.0
-        self._last_5m_rollup_ts: float = 0.0
-        self._last_hist_persist_ts: float = 0.0
+        init_mono = time.monotonic()
+        self._last_10s_rollup_ts: float = init_mono
+        self._last_5m_rollup_ts: float = init_mono
+        self._last_hist_persist_ts: float = init_mono
+        self._loaded_workspace: Path | None = None
 
         # Session statistics
         self._session_start_ts: float = time.time()
@@ -2621,11 +2653,14 @@ class HardwareMonitor:
 
     def configure_workspace(self, workspace_dir: Path) -> None:
         with self._lock:
+            changed = self._loaded_workspace != workspace_dir or self.workspace_dir != workspace_dir
             self.workspace_dir = workspace_dir
-        self._load_persisted()
+        if changed:
+            self._load_persisted(force_history=True)
 
-    def _load_persisted(self) -> None:
+    def _load_persisted(self, *, force_history: bool = False) -> None:
         with self._lock:
+            self._loaded_workspace = self.workspace_dir
             if self.settings_file.exists():
                 try:
                     raw = json.loads(self.settings_file.read_text(encoding="utf-8"))
@@ -2642,7 +2677,7 @@ class HardwareMonitor:
                         self._job_benchmarks = list(raw_b.get("job_runs") or [])[:_MAX_JOB_BENCHMARKS]
                 except Exception:
                     pass
-            if self.history_file.exists() and not self._hist_10s and not self._hist_5m:
+            if self.history_file.exists() and (force_history or (not self._hist_10s and not self._hist_5m)):
                 try:
                     raw_h = json.loads(self.history_file.read_text(encoding="utf-8"))
                     if isinstance(raw_h, dict):
@@ -3123,8 +3158,13 @@ class HardwareMonitor:
                 args.append("--normalvram")
             args.extend(["--reserve-vram", f"{reserve:.1f}"])
 
-        if pref_gpu is not None and pref_gpu >= 0 and len(self._detected_gpus) > 1:
-            args.extend(["--cuda-device", str(pref_gpu)])
+        with self._lock:
+            gpus_snap = list(self._detected_gpus)
+        if pref_gpu is not None and pref_gpu >= 0 and len(gpus_snap) > 1:
+            # Map preferred GPU index to NVIDIA CUDA-only device index when heterogeneous GPUs exist
+            nv_indices = [i for i, g in enumerate(gpus_snap) if str(g.get("vendor") or "") == "NVIDIA"]
+            if pref_gpu in nv_indices:
+                args.extend(["--cuda-device", str(nv_indices.index(pref_gpu))])
         return args
 
     # ------------------------------------------------------------------

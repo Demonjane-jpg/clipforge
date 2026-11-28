@@ -146,6 +146,7 @@ def detect_gpu_info() -> dict[str, Any]:
                 text=True,
                 timeout=3.0,
                 check=False,
+                **({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}),
             )
             if res.returncode == 0 and res.stdout.strip():
                 first_line = res.stdout.strip().splitlines()[0]

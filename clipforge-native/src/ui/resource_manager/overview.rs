@@ -131,10 +131,26 @@ pub fn render_overview_tab(
 
     // 2. Live Resource Graph (Selectable Time Range + Toggleable Lines)
     card_frame_soft().show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             ui.label(RichText::new("Live Utilization & Telemetry").strong().size(11.5).color(Color32::WHITE));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                for rk in ["session", "1h", "15m", "5m", "60s"] {
+            if !compact {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for rk in ["session", "1h", "15m", "5m", "60s"] {
+                        let act = app.rm_graph_range == rk;
+                        let b = egui::Button::new(RichText::new(rk).size(9.5))
+                            .fill(if act { ACCENT_BLUE } else { BG_ELEVATED });
+                        if ui.add(b).clicked() {
+                            app.rm_graph_range = rk.into();
+                            pending.push(ApiCommand::RefreshResources { range: rk.into() });
+                        }
+                    }
+                });
+            }
+        });
+        if compact {
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                for rk in ["60s", "5m", "15m", "1h", "session"] {
                     let act = app.rm_graph_range == rk;
                     let b = egui::Button::new(RichText::new(rk).size(9.5))
                         .fill(if act { ACCENT_BLUE } else { BG_ELEVATED });
@@ -144,7 +160,7 @@ pub fn render_overview_tab(
                     }
                 }
             });
-        });
+        }
 
         ui.add_space(4.0);
         let s = &hw.history_window.series;
@@ -155,15 +171,21 @@ pub fn render_overview_tab(
         let temp_s = if s.gpu_temp.len() >= 2 { &s.gpu_temp } else { &hw.history.gpu_temp };
         let pow_s = if s.gpu_power.len() >= 2 { &s.gpu_power } else { &hw.history.gpu_power };
 
-        // Toggleable legend chips
+        // Toggleable legend chips with live current values
         ui.horizontal_wrapped(|ui| {
-            let line_meta: [(usize, &str, Color32, bool); 6] = [
-                (0, "GPU", ACCENT_CYAN, series_has_data(gpu_s)),
-                (1, "VRAM", ACCENT_PURPLE, series_has_data(vram_s)),
-                (2, "CPU", ACCENT_AMBER, series_has_data(cpu_s)),
-                (3, "RAM", ACCENT_GREEN, series_has_data(ram_s)),
-                (4, "GPU Temp", ACCENT_RED, series_has_data(temp_s)),
-                (5, "Power", ACCENT_INDIGO, series_has_data(pow_s)),
+            let gpu_cur = r.gpu_util_pct.map(|v| format!(" {v:.0}%")).unwrap_or_default();
+            let vram_cur = r.vram_pct.map(|v| format!(" {v:.0}%")).unwrap_or_default();
+            let cpu_cur = r.cpu_util_pct.map(|v| format!(" {v:.0}%")).unwrap_or_default();
+            let ram_cur = r.ram_pct.map(|v| format!(" {v:.0}%")).unwrap_or_default();
+            let tmp_cur = r.gpu_temp_c.map(|_| format!(" {}", fmt_temp_opt(r.gpu_temp_c, &mon.temp_unit))).unwrap_or_default();
+            let pwr_cur = r.gpu_power_w.map(|v| format!(" {v:.0}W")).unwrap_or_default();
+            let line_meta: [(usize, String, Color32, bool); 6] = [
+                (0, format!("GPU{gpu_cur}"), ACCENT_CYAN, series_has_data(gpu_s)),
+                (1, format!("VRAM{vram_cur}"), ACCENT_PURPLE, series_has_data(vram_s)),
+                (2, format!("CPU{cpu_cur}"), ACCENT_AMBER, series_has_data(cpu_s)),
+                (3, format!("RAM{ram_cur}"), ACCENT_GREEN, series_has_data(ram_s)),
+                (4, format!("Temp{tmp_cur}"), ACCENT_RED, series_has_data(temp_s)),
+                (5, format!("Power{pwr_cur}"), ACCENT_INDIGO, series_has_data(pow_s)),
             ];
             for (idx, lbl, col, has) in line_meta {
                 let on = app.rm_visible_lines[idx];
@@ -259,15 +281,14 @@ pub fn render_overview_tab(
             };
             Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 24))
-                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 120)))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 120)))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(10, 7))
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(format!("⚠ {}", w.title)).strong().size(11.0).color(col));
-                        ui.label(RichText::new(&w.detail).size(10.2).color(TEXT_PRIMARY));
-                        if !w.action_label.is_empty() {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(format!("⚠ {}", w.title)).strong().size(11.0).color(col));
+                            if !w.action_label.is_empty() {
                                 if ui.small_button(&w.action_label).clicked() {
                                     match w.action_id.as_str() {
                                         "unload_inactive" => pending.push(ApiCommand::UnloadInactiveModels),
@@ -277,8 +298,9 @@ pub fn render_overview_tab(
                                         _ => {}
                                     }
                                 }
-                            });
-                        }
+                            }
+                        });
+                        ui.label(RichText::new(&w.detail).size(10.2).color(TEXT_PRIMARY));
                     });
                 });
             ui.add_space(4.0);
@@ -332,16 +354,20 @@ fn summary_card(
 ) {
     Frame::new()
         .fill(BG_CARD)
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(9))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.set_width((width - 22.0).max(95.0));
-            ui.label(RichText::new(label).size(9.2).strong().color(TEXT_MUTED));
-            ui.label(RichText::new(value).strong().monospace().size(15.0).color(accent));
-            ui.label(RichText::new(truncate_str(sub, 28)).size(9.5).color(TEXT_MUTED));
-            ui.add_space(3.0);
-            progress_bar_slim(ui, frac, accent);
+            // Explicit vertical layout required inside egui::Grid cells (which default to left-to-right)!
+            ui.vertical(|ui| {
+                ui.set_width((width - 22.0).max(105.0));
+                ui.label(RichText::new(label).size(9.2).strong().color(TEXT_MUTED));
+                ui.add_space(1.0);
+                ui.label(RichText::new(value).strong().monospace().size(14.5).color(accent));
+                ui.label(RichText::new(truncate_str(sub, 28)).size(9.5).color(TEXT_MUTED));
+                ui.add_space(4.0);
+                progress_bar_slim(ui, frac, accent);
+            });
         });
 }
 

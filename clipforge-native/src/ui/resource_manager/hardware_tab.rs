@@ -309,17 +309,15 @@ fn render_gpu_card(
             if gpu.is_primary {
                 badge(ui, "Selected", ACCENT_BLUE);
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "GPU {} · {}",
-                        gpu.index,
-                        if gpu.provider.is_empty() { "None" } else { &gpu.provider }
-                    ))
-                    .size(9.5)
-                    .color(TEXT_MUTED),
-                );
-            });
+            ui.label(
+                RichText::new(format!(
+                    "GPU {} · {}",
+                    gpu.index,
+                    if gpu.provider.is_empty() { "None" } else { &gpu.provider }
+                ))
+                .size(9.5)
+                .color(TEXT_MUTED),
+            );
         });
 
         if collapsed {
@@ -433,28 +431,26 @@ fn render_gpu_card(
             };
             let other_mb = (used_mb - models_mb).max(0.0);
             let avail_mb = (tot_mb - used_mb).max(0.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(if gpu.unified_memory { "Unified Memory" } else { "Dedicated VRAM" })
                         .strong()
                         .size(10.2)
                         .color(TEXT_PRIMARY),
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let s = if gpu.vram_used_mb.is_some() {
-                        format!(
-                            "{} / {} (Models {} · Other {} · Avail {})",
-                            fmt_mem_gb(used_mb / 1024.0, &mon.mem_unit),
-                            fmt_mem_gb(tot_mb / 1024.0, &mon.mem_unit),
-                            fmt_mem_gb(models_mb / 1024.0, &mon.mem_unit),
-                            fmt_mem_gb(other_mb / 1024.0, &mon.mem_unit),
-                            fmt_mem_gb(avail_mb / 1024.0, &mon.mem_unit),
-                        )
-                    } else {
-                        format!("Usage Unavailable / {} total", fmt_mem_gb(tot_mb / 1024.0, &mon.mem_unit))
-                    };
-                    ui.label(RichText::new(s).monospace().size(9.5).color(TEXT_MUTED));
-                });
+                let s = if gpu.vram_used_mb.is_some() {
+                    format!(
+                        "{} / {} (Models {} · Other {} · Avail {})",
+                        fmt_mem_gb(used_mb / 1024.0, &mon.mem_unit),
+                        fmt_mem_gb(tot_mb / 1024.0, &mon.mem_unit),
+                        fmt_mem_gb(models_mb / 1024.0, &mon.mem_unit),
+                        fmt_mem_gb(other_mb / 1024.0, &mon.mem_unit),
+                        fmt_mem_gb(avail_mb / 1024.0, &mon.mem_unit),
+                    )
+                } else {
+                    format!("Usage Unavailable / {} total", fmt_mem_gb(tot_mb / 1024.0, &mon.mem_unit))
+                };
+                ui.label(RichText::new(s).monospace().size(9.5).color(TEXT_MUTED));
             });
             let (bar_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(80.0), 8.0), Sense::hover());
             let p = ui.painter_at(bar_r);
@@ -507,7 +503,7 @@ fn collapsible_hw_card(
 ) {
     let collapsed = app.rm_collapsed_hw.contains(id_key);
     card_frame_soft().show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let arrow = if collapsed { "▸" } else { "▾" };
             if ui.small_button(arrow).clicked() {
                 if collapsed {
@@ -519,9 +515,7 @@ fn collapsible_hw_card(
             ui.label(RichText::new(title).strong().size(11.8).color(Color32::WHITE));
             ui.label(RichText::new(truncate_str(subtitle, 34)).size(10.2).color(TEXT_MUTED));
             if !provider.is_empty() {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(provider).size(9.4).color(TEXT_MUTED));
-                });
+                badge(ui, provider, BG_ELEVATED);
             }
         });
         if !collapsed {

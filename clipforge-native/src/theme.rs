@@ -335,7 +335,7 @@ pub fn danger_button(text: &str) -> egui::Button<'_> {
 
 pub fn parse_hex_color(hex: &str, fallback: Color32) -> Color32 {
     let clean = hex.trim().trim_start_matches('#');
-    if clean.len() == 6 {
+    if clean.len() == 6 && clean.is_ascii() {
         if let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&clean[0..2], 16),
             u8::from_str_radix(&clean[2..4], 16),

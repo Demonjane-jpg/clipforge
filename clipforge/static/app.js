@@ -3582,13 +3582,19 @@ function buildModelManagerCard(m) {
       const useBtn = document.createElement("button");
       useBtn.type = "button";
       useBtn.className = "btn btn-secondary btn-sm";
-      useBtn.textContent = m.requires_audio ? "Talk-Sync" : "Use";
+      useBtn.textContent = m.requires_audio ? "Talk-Sync" : m.kind === "audio" ? "Music Studio" : "Use";
       useBtn.addEventListener("click", () => {
         if (m.requires_audio) {
           switchLeftTab("tab-subs");
           el.modelsModal.classList.add("hidden");
           el.voiceTextInput?.focus();
           showToast("Pick a saved friend + dialogue and click 🗣 Talk-Sync Video!", "info");
+          return;
+        }
+        if (m.kind === "audio") {
+          switchLeftTab("tab-subs");
+          el.modelsModal.classList.add("hidden");
+          showToast(`${m.display_name || m.id} is ready — generate songs in the Voice & Music tab!`, "info");
           return;
         }
         genState.userPickedModel = true;
@@ -3672,7 +3678,7 @@ function renderModelsModal() {
   for (const m of models) {
     const card = buildModelManagerCard(m);
     if (m.kind === "image") el.modelsImageList.appendChild(card);
-    else if (m.kind === "utility" && el.modelsUtilityList) el.modelsUtilityList.appendChild(card);
+    else if ((m.kind === "utility" || m.kind === "audio") && el.modelsUtilityList) el.modelsUtilityList.appendChild(card);
     else el.modelsVideoList.appendChild(card);
   }
 }

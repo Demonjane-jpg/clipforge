@@ -2218,112 +2218,119 @@ def is_comfyui_reachable(base_url: str = COMFYUI_URL) -> bool:
         return False
 
 
+_COMFY_PROC: subprocess.Popen[Any] | None = None
+_COMFY_START_LOCK = threading.Lock()
+
+
 def ensure_comfyui_running(
     comfy_dir: Path = COMFYUI_DIR,
     base_url: str = COMFYUI_URL,
     wait_sec: float = 45.0,
 ) -> dict[str, Any]:
     """Start headless ComfyUI on the configured loopback URL if not already listening."""
+    global _COMFY_PROC
     if is_comfyui_reachable(base_url):
         return {"running": True, "url": base_url, "started_now": False}
 
-    py_exe = resolve_comfyui_python(comfy_dir)
-    main_py = comfy_dir / "main.py"
-    if py_exe is None or not main_py.exists():
-        raise RuntimeError(
-            f"ComfyUI installation not found at {comfy_dir}. "
-            "Set CLIPFORGE_COMFYUI_DIR to your ComfyUI folder (with .venv/ or venv/)."
-        )
-
-    parsed = urlparse(base_url)
-    listen_host = parsed.hostname or "127.0.0.1"
-    listen_port = str(parsed.port or 8188)
-
-    tmp_dir = comfy_dir / ".tmp"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    log_path = comfy_dir / "comfyui_server.log"
-
-    # Strip PyInstaller _MEIPASS paths from PATH / LD_LIBRARY_PATH so ComfyUI never loads bundled libs
-    clean_env = clean_pyinstaller_env()
-    env = {
-        **clean_env,
-        "HF_HOME": str(comfy_dir / ".hf-cache"),
-        "TMP": str(tmp_dir),
-        "TEMP": str(tmp_dir),
-        "TMPDIR": str(tmp_dir),
-        "PYTHONUTF8": "1",
-    }
-    extra_args_raw = os.environ.get("CLIPFORGE_COMFYUI_ARGS", "").strip()
-    if extra_args_raw:
-        extra_args = shlex.split(extra_args_raw)
-    else:
-        gpu = detect_gpu_info()
-        # Reserve explicit VRAM headroom for GGUF dequantization buffers + desktop compositor:
-        # ComfyUI's default Linux reserve (400MB) causes 12-14GB GGUFs (LTX-2.3 22B, Qwen-Edit) to OOM on 16GB cards.
-        vram_mb = int(gpu.get("vram_mb") or 0)
-        try:
-            from .hardware_monitor import hardware_monitor
-
-            extra_args = hardware_monitor.get_comfyui_launch_args(vram_mb)
-        except Exception:
-            if vram_mb == 0 or vram_mb <= 10240:
-                extra_args = ["--lowvram", "--reserve-vram", "1.5"]
-            elif vram_mb < 22000:
-                extra_args = ["--reserve-vram", "3.0"]
-            else:
-                extra_args = ["--reserve-vram", "2.0"]
-
-    if "--preview-method" not in extra_args:
-        extra_args.extend(["--preview-method", "latent2rgb"])
-
-    if "--extra-model-paths-config" not in extra_args:
-        try:
-            from .download_center import download_center
-
-            extra_yaml = download_center.extra_model_paths_file
-            if download_center.get_custom_destination() is not None and extra_yaml.exists():
-                extra_args.extend(["--extra-model-paths-config", str(extra_yaml)])
-        except Exception:
-            pass
-
-    # Auto-enable SageAttention if installed in ComfyUI's venv (major RTX 40-series Ada speedup)
-    if "--use-sage-attention" not in extra_args:
-        venv_root = py_exe.parent.parent
-        has_sage = (venv_root / "Lib" / "site-packages" / "sageattention").exists() or any(
-            (venv_root / "lib").glob("python*/site-packages/sageattention")
-        )
-        if has_sage:
-            extra_args.append("--use-sage-attention")
-
-    cmd = [
-        str(py_exe),
-        str(main_py),
-        "--listen",
-        listen_host,
-        "--port",
-        listen_port,
-        *extra_args,
-        "--disable-auto-launch",
-    ]
-    with open(log_path, "ab") as log_fh:
-        subprocess.Popen(
-            cmd,
-            cwd=str(comfy_dir),
-            stdout=log_fh,
-            stderr=log_fh,
-            env=env,
-            **detached_popen_kwargs(),
-        )
-
-    deadline = time.monotonic() + wait_sec
-    while time.monotonic() < deadline:
+    with _COMFY_START_LOCK:
         if is_comfyui_reachable(base_url):
-            return {"running": True, "url": base_url, "started_now": True}
-        time.sleep(1.0)
+            return {"running": True, "url": base_url, "started_now": False}
 
-    raise RuntimeError(
-        f"ComfyUI failed to become reachable at {base_url} within {wait_sec}s. Check {log_path}"
-    )
+        py_exe = resolve_comfyui_python(comfy_dir)
+        main_py = comfy_dir / "main.py"
+        if py_exe is None or not main_py.exists():
+            raise RuntimeError(
+                f"ComfyUI installation not found at {comfy_dir}. "
+                "Set CLIPFORGE_COMFYUI_DIR to your ComfyUI folder (with .venv/ or venv/)."
+            )
+
+        parsed = urlparse(base_url)
+        listen_host = parsed.hostname or "127.0.0.1"
+        listen_port = str(parsed.port or 8188)
+
+        tmp_dir = comfy_dir / ".tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        log_path = comfy_dir / "comfyui_server.log"
+
+        # Strip PyInstaller _MEIPASS paths from PATH / LD_LIBRARY_PATH so ComfyUI never loads bundled libs
+        clean_env = clean_pyinstaller_env()
+        env = {
+            **clean_env,
+            "HF_HOME": str(comfy_dir / ".hf-cache"),
+            "TMP": str(tmp_dir),
+            "TEMP": str(tmp_dir),
+            "TMPDIR": str(tmp_dir),
+            "PYTHONUTF8": "1",
+        }
+        extra_args_raw = os.environ.get("CLIPFORGE_COMFYUI_ARGS", "").strip()
+        if extra_args_raw:
+            extra_args = shlex.split(extra_args_raw)
+        else:
+            gpu = detect_gpu_info()
+            vram_mb = int(gpu.get("vram_mb") or 0)
+            try:
+                from .hardware_monitor import hardware_monitor
+
+                extra_args = hardware_monitor.get_comfyui_launch_args(vram_mb)
+            except Exception:
+                if vram_mb == 0 or vram_mb <= 10240:
+                    extra_args = ["--lowvram", "--reserve-vram", "1.5"]
+                elif vram_mb < 22000:
+                    extra_args = ["--reserve-vram", "3.0"]
+                else:
+                    extra_args = ["--reserve-vram", "2.0"]
+
+        if "--preview-method" not in extra_args:
+            extra_args.extend(["--preview-method", "latent2rgb"])
+
+        if "--extra-model-paths-config" not in extra_args:
+            try:
+                from .download_center import download_center
+
+                extra_yaml = download_center.extra_model_paths_file
+                if download_center.get_custom_destination() is not None and extra_yaml.exists():
+                    extra_args.extend(["--extra-model-paths-config", str(extra_yaml)])
+            except Exception:
+                pass
+
+        # Auto-enable SageAttention if installed in ComfyUI's venv (major RTX 40-series Ada speedup)
+        if "--use-sage-attention" not in extra_args:
+            venv_root = py_exe.parent.parent
+            has_sage = (venv_root / "Lib" / "site-packages" / "sageattention").exists() or any(
+                (venv_root / "lib").glob("python*/site-packages/sageattention")
+            )
+            if has_sage:
+                extra_args.append("--use-sage-attention")
+
+        cmd = [
+            str(py_exe),
+            str(main_py),
+            "--listen",
+            listen_host,
+            "--port",
+            listen_port,
+            *extra_args,
+            "--disable-auto-launch",
+        ]
+        with open(log_path, "ab") as log_fh:
+            _COMFY_PROC = subprocess.Popen(
+                cmd,
+                cwd=str(comfy_dir),
+                stdout=log_fh,
+                stderr=log_fh,
+                env=env,
+                **detached_popen_kwargs(),
+            )
+
+        deadline = time.monotonic() + wait_sec
+        while time.monotonic() < deadline:
+            if is_comfyui_reachable(base_url):
+                return {"running": True, "url": base_url, "started_now": True}
+            time.sleep(1.0)
+
+        raise RuntimeError(
+            f"ComfyUI failed to become reachable at {base_url} within {wait_sec}s. Check {log_path}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -4966,8 +4973,9 @@ class GenerationJobManager:
         with self._lock:
             self._jobs[job.id] = job
             if len(self._jobs) > 30:
-                oldest = next(iter(self._jobs))
-                del self._jobs[oldest]
+                evict_id = next((k for k, v in self._jobs.items() if v.status not in ("running", "queued")), None)
+                if evict_id is not None:
+                    del self._jobs[evict_id]
         return job
 
     def get(self, job_id: str) -> GenerationJob | None:
@@ -4976,6 +4984,7 @@ class GenerationJobManager:
 
     def update(self, job_id: str, **kwargs: Any) -> None:
         completed_info: tuple[str, str, float] | None = None
+        failed_err: str | None = None
         with self._lock:
             job = self._jobs.get(job_id)
             if job:
@@ -4985,6 +4994,8 @@ class GenerationJobManager:
                 if prev_status != "completed" and job.status == "completed":
                     dur = max(0.05, time.time() - float(getattr(job, "created_at", time.time())))
                     completed_info = (job.model, job.kind, dur)
+                elif prev_status != "failed" and job.status == "failed":
+                    failed_err = str(job.error or "")
         if completed_info is not None:
             try:
                 from .hardware_monitor import hardware_monitor
@@ -4996,18 +5007,28 @@ class GenerationJobManager:
                 )
             except Exception:
                 pass
+        if failed_err is not None:
+            try:
+                from .hardware_monitor import hardware_monitor
+
+                hardware_monitor.record_stat_event("failed_gen")
+                if "out of memory" in failed_err.lower() or "oom" in failed_err.lower():
+                    hardware_monitor.record_stat_event("oom")
+            except Exception:
+                pass
 
     def cancel(self, job_id: str, base_url: str = COMFYUI_URL) -> bool:
         with self._lock:
             job = self._jobs.get(job_id)
             if not job or job.status not in ("queued", "running"):
                 return False
+            was_running = job.status == "running"
             job.cancel_event.set()
             job.status = "canceled"
             job.message = "Canceled by user"
             pid = job.prompt_id
 
-        # Remove from ComfyUI pending queue AND interrupt active GPU execution if running
+        # Remove from ComfyUI pending queue AND interrupt active GPU execution only if this job was running
         try:
             if pid:
                 q = httpx.get(f"{base_url}/queue", timeout=3.0).json()
@@ -5017,7 +5038,7 @@ class GenerationJobManager:
                     httpx.post(f"{base_url}/queue", json={"delete": [pid]}, timeout=3.0)
                 if pid in running_ids:
                     httpx.post(f"{base_url}/interrupt", timeout=3.0)
-            else:
+            elif was_running:
                 httpx.post(f"{base_url}/interrupt", timeout=3.0)
         except Exception:
             pass
@@ -5034,6 +5055,7 @@ class GenerationJobManager:
                     "status": j.status,
                     "message": j.message,
                     "progress_pct": j.progress_pct,
+                    "created_at": j.created_at,
                     "preview_data_url": j.preview_data_url if j.status == "running" else None,
                     "result": j.result,
                     "error": j.error,

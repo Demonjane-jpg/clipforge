@@ -1168,31 +1168,33 @@ impl ClipForgeApp {
                 let step = if i.modifiers.shift { 1.0 } else { 0.1 };
                 self.player.seek_to(self.player.playhead_sec + step, active_dur);
             }
-            if i.key_pressed(egui::Key::S) && !i.modifiers.ctrl {
-                if let Some(cid) = match &self.selected {
-                    Some(SelectedEntity::Clip(id)) => Some(id.clone()),
-                    _ => active_clip_at(&self.summary.schedule, self.player.playhead_sec).map(|c| c.clip_id.clone()),
-                } {
-                    self.api.send(ApiCommand::SplitClip {
-                        clip_id: cid,
-                        timeline_sec: self.player.playhead_sec,
-                    });
-                }
-            }
-            if (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) && !self.lightbox.open {
-                if let Some(sel) = self.selected.take() {
-                    match sel {
-                        SelectedEntity::Clip(id) => self.api.send(ApiCommand::RemoveClip(id)),
-                        SelectedEntity::Subtitle(id) => self.api.send(ApiCommand::RemoveSubtitle(id)),
-                        SelectedEntity::Sfx(id) => self.api.send(ApiCommand::RemoveAudioOverlay(id)),
+            if self.ui_mode == UiMode::Pro {
+                if i.key_pressed(egui::Key::S) && !i.modifiers.ctrl {
+                    if let Some(cid) = match &self.selected {
+                        Some(SelectedEntity::Clip(id)) => Some(id.clone()),
+                        _ => active_clip_at(&self.summary.schedule, self.player.playhead_sec).map(|c| c.clip_id.clone()),
+                    } {
+                        self.api.send(ApiCommand::SplitClip {
+                            clip_id: cid,
+                            timeline_sec: self.player.playhead_sec,
+                        });
                     }
                 }
-            }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::Z) {
-                self.api.send(ApiCommand::Undo);
-            }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::Y) {
-                self.api.send(ApiCommand::Redo);
+                if (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) && !self.lightbox.open {
+                    if let Some(sel) = self.selected.take() {
+                        match sel {
+                            SelectedEntity::Clip(id) => self.api.send(ApiCommand::RemoveClip(id)),
+                            SelectedEntity::Subtitle(id) => self.api.send(ApiCommand::RemoveSubtitle(id)),
+                            SelectedEntity::Sfx(id) => self.api.send(ApiCommand::RemoveAudioOverlay(id)),
+                        }
+                    }
+                }
+                if i.modifiers.ctrl && i.key_pressed(egui::Key::Z) {
+                    self.api.send(ApiCommand::Undo);
+                }
+                if i.modifiers.ctrl && i.key_pressed(egui::Key::Y) {
+                    self.api.send(ApiCommand::Redo);
+                }
             }
         });
     }
@@ -1278,13 +1280,14 @@ impl eframe::App for ClipForgeApp {
                 range: self.rm_graph_range.clone(),
             });
         }
-        ctx.request_repaint_after(Duration::from_millis(
-            if active_jobs || active_dls || self.show_hardware_popover || self.hardware.benchmarks.running {
-                350
-            } else {
-                1000
-            },
-        ));
+        let repaint_ms = if self.show_hardware_popover && hw_ms <= 500 {
+            200
+        } else if active_jobs || active_dls || self.show_hardware_popover || self.hardware.benchmarks.running {
+            350
+        } else {
+            1000
+        };
+        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
 
         // Prune expired toasts
         self.toasts.retain(|t| t.created.elapsed() < Duration::from_secs(4));

@@ -3,7 +3,8 @@ use crate::app::ClipForgeApp;
 use crate::models::HardwareSnapshot;
 use crate::theme::*;
 use crate::ui::resource_manager::{fmt_mem_gb, fmt_mem_mb_opt, progress_bar_slim, truncate_str};
-use egui::{Align, Color32, Layout, RichText, Stroke};
+use egui::{Color32, RichText, Stroke};
+use serde_json::json;
 
 // ---------------------------------------------------------------------------
 // Tab 3: AI Models Residency & Memory Attribution
@@ -20,36 +21,33 @@ pub fn render_models_tab(
 
     // Header Summary Card
     card_frame_soft().show(ui, |ui| {
+        ui.label(RichText::new("Loaded & Attributed AI Models").strong().size(12.0).color(Color32::WHITE));
+        ui.label(
+            RichText::new(format!(
+                "{} resident  ·  {} installed  ·  Attributed: {}  ·  Other GPU allocations: {}",
+                ms.loaded_count,
+                ms.installed_count,
+                fmt_mem_gb(ms.attributed_model_vram_mb / 1024.0, &mon.mem_unit),
+                fmt_mem_mb_opt(ms.other_allocations_mb, &mon.mem_unit),
+            ))
+            .size(10.0)
+            .color(TEXT_MUTED),
+        );
+        ui.add_space(5.0);
         ui.horizontal_wrapped(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Loaded & Attributed AI Models").strong().size(12.0).color(Color32::WHITE));
-                ui.label(
-                    RichText::new(format!(
-                        "{} resident  ·  {} installed  ·  Attributed: {}  ·  Other GPU allocations: {}",
-                        ms.loaded_count,
-                        ms.installed_count,
-                        fmt_mem_gb(ms.attributed_model_vram_mb / 1024.0, &mon.mem_unit),
-                        fmt_mem_mb_opt(ms.other_allocations_mb, &mon.mem_unit),
-                    ))
-                    .size(10.0)
-                    .color(TEXT_MUTED),
-                );
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .button("🧹 Unload All Inactive")
-                    .on_hover_text("Safely clears cached/inactive models; active Generating models are protected.")
-                    .clicked()
-                {
-                    pending.push(ApiCommand::UnloadInactiveModels);
-                }
-                if ui.small_button("📚 Model Library").clicked() {
-                    app.show_models_modal = true;
-                }
-            });
+            if ui
+                .button("🧹 Unload All Inactive")
+                .on_hover_text("Safely clears cached/inactive models; active Generating models are protected.")
+                .clicked()
+            {
+                pending.push(ApiCommand::UnloadInactiveModels);
+            }
+            if ui.button("📚 Model Library").clicked() {
+                app.show_models_modal = true;
+            }
         });
         if !ms.selective_unload_note.is_empty() {
-            ui.add_space(3.0);
+            ui.add_space(4.0);
             ui.label(RichText::new(&ms.selective_unload_note).size(9.4).color(TEXT_MUTED));
         }
     });
@@ -101,7 +99,7 @@ pub fn render_models_tab(
         };
         card_frame_soft().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(truncate_str(&m.name, 34)).strong().size(11.5).color(Color32::WHITE));
+                ui.label(RichText::new(truncate_str(&m.name, 38)).strong().size(11.5).color(Color32::WHITE));
                 badge(ui, &m.status, st_col);
                 badge(ui, &m.category, BG_ELEVATED);
                 if m.protected_active {
@@ -110,17 +108,20 @@ pub fn render_models_tab(
                 if m.pinned {
                     badge(ui, "📌 Pinned", ACCENT_PURPLE);
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let v_txt = match m.vram_mb {
-                        Some(mb) => format!(
-                            "{} ({})",
-                            fmt_mem_gb(mb / 1024.0, &mon.mem_unit),
-                            if m.memory_source == "measured" { "Measured" } else { "Est." }
-                        ),
-                        None => "0 / Unloaded".into(),
-                    };
-                    ui.label(RichText::new(v_txt).strong().monospace().size(10.5).color(st_col));
-                });
+                let v_txt = match (m.vram_mb, m.ram_mb) {
+                    (Some(mb), _) => format!(
+                        "VRAM {} ({})",
+                        fmt_mem_gb(mb / 1024.0, &mon.mem_unit),
+                        if m.memory_source == "measured" { "Measured" } else { "Est." }
+                    ),
+                    (None, Some(rmb)) => format!(
+                        "RAM {} ({})",
+                        fmt_mem_gb(rmb / 1024.0, &mon.mem_unit),
+                        if m.memory_source == "measured" { "Measured" } else { "Est." }
+                    ),
+                    (None, None) => "Unloaded".into(),
+                };
+                ui.label(RichText::new(v_txt).strong().monospace().size(10.2).color(st_col));
             });
 
             let sz_txt = m
@@ -157,13 +158,30 @@ pub fn render_models_tab(
                 }
                 if !m.alternatives.is_empty() {
                     if ui.small_button("⚖ Check Lighter Alt").clicked() {
-                        app.rm_compat_model_id = m.alternatives[0].clone();
+                        let alt = m.alternatives[0].clone();
+                        app.rm_compat_model_id = alt.clone();
+                        app.rm_compat_eval = None;
                         app.hardware_tab = 4;
+                        pending.push(ApiCommand::CheckModelCompat(json!({
+                            "model_id": alt,
+                            "resolution": app.rm_compat_res,
+                            "batch_size": app.rm_compat_batch,
+                            "num_frames": app.rm_compat_frames,
+                            "enable_offload": app.rm_compat_offload,
+                        })));
                     }
                 }
                 if ui.small_button("✓ Check Compat").clicked() {
                     app.rm_compat_model_id = m.id.clone();
+                    app.rm_compat_eval = None;
                     app.hardware_tab = 4;
+                    pending.push(ApiCommand::CheckModelCompat(json!({
+                        "model_id": m.id,
+                        "resolution": app.rm_compat_res,
+                        "batch_size": app.rm_compat_batch,
+                        "num_frames": app.rm_compat_frames,
+                        "enable_offload": app.rm_compat_offload,
+                    })));
                 }
             });
         });
@@ -193,21 +211,22 @@ pub fn render_processes_tab(
             if ps.active_downloads > 0 {
                 badge(ui, &format!("{} downloading", ps.active_downloads), ACCENT_BLUE);
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                for (k, lbl) in [
-                    ("service", "Services"),
-                    ("download", "Downloads"),
-                    ("generation", "Generations"),
-                    ("all", "All"),
-                ] {
-                    let act = app.rm_proc_filter == k;
-                    let b = egui::Button::new(RichText::new(lbl).size(9.8))
-                        .fill(if act { ACCENT_BLUE } else { BG_ELEVATED });
-                    if ui.add(b).clicked() {
-                        app.rm_proc_filter = k.into();
-                    }
+        });
+        ui.add_space(5.0);
+        ui.horizontal_wrapped(|ui| {
+            for (k, lbl) in [
+                ("all", "All"),
+                ("generation", "Generations"),
+                ("download", "Downloads"),
+                ("service", "Services"),
+            ] {
+                let act = app.rm_proc_filter == k;
+                let b = egui::Button::new(RichText::new(lbl).size(9.8))
+                    .fill(if act { ACCENT_BLUE } else { BG_ELEVATED });
+                if ui.add(b).clicked() {
+                    app.rm_proc_filter = k.into();
                 }
-            });
+            }
         });
     });
 
@@ -216,7 +235,7 @@ pub fn render_processes_tab(
         ui.add_space(5.0);
         egui::Frame::new()
             .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 28))
-            .stroke(Stroke::new(1.0, ACCENT_RED))
+            .stroke(Stroke::new(1.0_f32, ACCENT_RED))
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::symmetric(10, 7))
             .show(ui, |ui| {
@@ -266,45 +285,46 @@ pub fn render_processes_tab(
         };
         card_frame_soft().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(truncate_str(&p.name, 36)).strong().size(11.2).color(Color32::WHITE));
+                ui.label(RichText::new(truncate_str(&p.name, 40)).strong().size(11.2).color(Color32::WHITE));
                 badge(ui, &p.status, st_col);
                 badge(ui, &p.category, BG_ELEVATED);
                 if let Some(pid) = p.pid {
                     ui.label(RichText::new(format!("PID {pid}")).monospace().size(9.5).color(TEXT_MUTED));
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if p.can_cancel && ui.small_button("✕ Cancel").clicked() {
-                        pending.push(ApiCommand::ProcessAction {
-                            proc_id: p.id.clone(),
-                            action: "cancel".into(),
-                            confirmed: true,
-                        });
-                    }
-                    if p.can_pause && ui.small_button("⏸ Pause").clicked() {
-                        pending.push(ApiCommand::ProcessAction {
-                            proc_id: p.id.clone(),
-                            action: "pause".into(),
-                            confirmed: true,
-                        });
-                    }
-                    if p.can_resume && ui.small_button("▶ Resume").clicked() {
-                        pending.push(ApiCommand::ProcessAction {
-                            proc_id: p.id.clone(),
-                            action: "resume".into(),
-                            confirmed: true,
-                        });
-                    }
-                    if p.can_force_stop && ui.small_button("⛔ Force Stop").clicked() {
-                        app.rm_confirm_stop = Some((p.id.clone(), p.name.clone()));
-                    }
-                    if ui.small_button("📋 Copy").clicked() {
-                        let txt = format!(
-                            "{} | {} | Status: {} | Backend: {} | Stage: {}",
-                            p.name, p.id, p.status, p.backend, p.stage
-                        );
-                        ui.ctx().copy_text(txt);
-                    }
-                });
+            });
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                if p.can_cancel && ui.small_button("✕ Cancel").clicked() {
+                    pending.push(ApiCommand::ProcessAction {
+                        proc_id: p.id.clone(),
+                        action: "cancel".into(),
+                        confirmed: true,
+                    });
+                }
+                if p.can_pause && ui.small_button("⏸ Pause").clicked() {
+                    pending.push(ApiCommand::ProcessAction {
+                        proc_id: p.id.clone(),
+                        action: "pause".into(),
+                        confirmed: true,
+                    });
+                }
+                if p.can_resume && ui.small_button("▶ Resume").clicked() {
+                    pending.push(ApiCommand::ProcessAction {
+                        proc_id: p.id.clone(),
+                        action: "resume".into(),
+                        confirmed: true,
+                    });
+                }
+                if p.can_force_stop && ui.small_button("⛔ Force Stop").clicked() {
+                    app.rm_confirm_stop = Some((p.id.clone(), p.name.clone()));
+                }
+                if ui.small_button("📋 Copy").clicked() {
+                    let txt = format!(
+                        "{} | {} | Status: {} | Backend: {} | Stage: {}",
+                        p.name, p.id, p.status, p.backend, p.stage
+                    );
+                    ui.ctx().copy_text(txt);
+                }
             });
 
             let gpu_s = p.gpu_pct.map(|v| format!("{v:.0}%")).unwrap_or_else(|| "—".into());

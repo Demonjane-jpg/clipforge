@@ -226,20 +226,47 @@ impl ApiBridge {
             });
         }
 
-        // 3. HTTP Command Dispatcher (spawns short-lived threads for slow ops so UI never blocks!)
+        // 3. HTTP Command Dispatcher (reuses shared HTTP client + in-flight polling guards!)
         {
             let base_url = Arc::new(base_url);
             let token = Arc::new(token);
             let ev_tx = ev_tx.clone();
             let ctx = ctx.clone();
+            let res_inflight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let gen_inflight = Arc::new(std::sync::atomic::AtomicBool::new(false));
             std::thread::spawn(move || {
+                use std::sync::atomic::Ordering;
                 while let Ok(cmd) = cmd_rx.recv() {
+                    let is_res_poll = matches!(cmd, ApiCommand::RefreshResources { .. } | ApiCommand::RefreshHardware);
+                    let is_gen_poll = matches!(cmd, ApiCommand::RefreshGenStatus);
+                    if is_res_poll
+                        && res_inflight
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_err()
+                    {
+                        continue;
+                    }
+                    if is_gen_poll
+                        && gen_inflight
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_err()
+                    {
+                        continue;
+                    }
                     let base_url = Arc::clone(&base_url);
                     let token = Arc::clone(&token);
                     let ev_tx = ev_tx.clone();
                     let ctx = ctx.clone();
+                    let res_flag = Arc::clone(&res_inflight);
+                    let gen_flag = Arc::clone(&gen_inflight);
                     std::thread::spawn(move || {
                         execute_command(&base_url, &token, cmd, &ev_tx);
+                        if is_res_poll {
+                            res_flag.store(false, Ordering::Release);
+                        }
+                        if is_gen_poll {
+                            gen_flag.store(false, Ordering::Release);
+                        }
                         ctx.request_repaint();
                     });
                 }
@@ -335,12 +362,22 @@ fn decode_image_file(path: &Path, max_dim: u32) -> Option<ColorImage> {
     Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
 }
 
-fn make_client(timeout_sec: u64) -> reqwest::blocking::Client {
-    reqwest::blocking::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(timeout_sec))
-        .build()
-        .unwrap_or_else(|_| reqwest::blocking::Client::new())
+static SHARED_HTTP_CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+
+fn shared_client() -> &'static reqwest::blocking::Client {
+    SHARED_HTTP_CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(8)
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new())
+    })
+}
+
+fn make_client(_timeout_sec: u64) -> reqwest::blocking::Client {
+    // Reuses a single global Tokio runtime & connection pool via Arc clone.
+    shared_client().clone()
 }
 
 fn api_error(resp: reqwest::blocking::Response) -> String {
@@ -377,9 +414,9 @@ fn post_json_val(
     body: &Value,
     timeout_sec: u64,
 ) -> Result<Value, String> {
-    let client = make_client(timeout_sec);
-    let resp = client
+    let resp = shared_client()
         .post(format!("{base}{path}"))
+        .timeout(Duration::from_secs(timeout_sec))
         .header("X-ClipForge-Token", tok)
         .json(body)
         .send()
@@ -391,9 +428,9 @@ fn post_json_val(
 }
 
 fn patch_json_val(base: &str, tok: &str, path: &str, body: &Value) -> Result<Value, String> {
-    let client = make_client(60);
-    let resp = client
+    let resp = shared_client()
         .patch(format!("{base}{path}"))
+        .timeout(Duration::from_secs(60))
         .header("X-ClipForge-Token", tok)
         .json(body)
         .send()
@@ -405,9 +442,9 @@ fn patch_json_val(base: &str, tok: &str, path: &str, body: &Value) -> Result<Val
 }
 
 fn get_json_val(base: &str, tok: &str, path: &str, timeout_sec: u64) -> Result<Value, String> {
-    let client = make_client(timeout_sec);
-    let resp = client
+    let resp = shared_client()
         .get(format!("{base}{path}"))
+        .timeout(Duration::from_secs(timeout_sec))
         .header("X-ClipForge-Token", tok)
         .send()
         .map_err(|e| e.to_string())?;
@@ -418,9 +455,9 @@ fn get_json_val(base: &str, tok: &str, path: &str, timeout_sec: u64) -> Result<V
 }
 
 fn delete_json_val(base: &str, tok: &str, path: &str) -> Result<Value, String> {
-    let client = make_client(60);
-    let resp = client
+    let resp = shared_client()
         .delete(format!("{base}{path}"))
+        .timeout(Duration::from_secs(60))
         .header("X-ClipForge-Token", tok)
         .send()
         .map_err(|e| e.to_string())?;
@@ -886,8 +923,13 @@ fn execute_command(base: &str, tok: &str, cmd: ApiCommand, tx: &Sender<ApiEvent>
             let p = format!("/api/resources/processes/{}/action", urlencoding::encode(&proc_id));
             match post_json_val(base, tok, &p, &json!({ "action": action, "confirmed": confirmed }), 15) {
                 Ok(v) => {
+                    let ok = v.get("result").and_then(|r| r.get("ok")).and_then(|b| b.as_bool()).unwrap_or(false);
                     let msg = v.get("result").and_then(|r| r.get("message")).and_then(|s| s.as_str()).unwrap_or("Action applied.").to_string();
-                    emit_ok(tx, msg);
+                    if ok {
+                        emit_ok(tx, msg);
+                    } else {
+                        let _ = tx.send(ApiEvent::Toast { message: msg, kind: ToastKind::Warning });
+                    }
                     if let Some(h) = v.get("hardware") {
                         if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(h.clone()) {
                             let _ = tx.send(ApiEvent::HardwareUpdated(hw));
@@ -1071,17 +1113,18 @@ fn execute_command(base: &str, tok: &str, cmd: ApiCommand, tx: &Sender<ApiEvent>
         ApiCommand::InstallCivitai(body) => {
             match post_json_val(base, tok, "/api/civitai/install", &body, 30) {
                 Ok(v) => {
-                    let fname = v
-                        .get("download")
-                        .and_then(|d| d.get("filename"))
+                    let dl = v.get("download");
+                    let fname = dl
+                        .and_then(|d| d.get("current_file").or_else(|| d.get("filename")).or_else(|| d.get("name")))
                         .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
                         .unwrap_or("model");
-                    let sub = v
-                        .get("download")
-                        .and_then(|d| d.get("target_subdir"))
+                    let dest = dl
+                        .and_then(|d| d.get("destination_dir").or_else(|| d.get("target_subdir")))
                         .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
                         .unwrap_or("models");
-                    emit_ok(tx, format!("Installing {fname} → ComfyUI/models/{sub}/"));
+                    emit_ok(tx, format!("Queued CivitAI install: {fname} → {dest}"));
                     execute_command(base, tok, ApiCommand::RefreshGenStatus, tx);
                 }
                 Err(e) => emit_err(tx, e),
@@ -1380,7 +1423,7 @@ fn execute_command(base: &str, tok: &str, cmd: ApiCommand, tx: &Sender<ApiEvent>
                         let bypass = if r.refusal_bypassed { " (refusal bypassed!)" } else { "" };
                         let msg = if let Some(mname) = r.source.strip_prefix("local_llm:") {
                             let short = mname.split('/').last().unwrap_or(mname);
-                            let short_lbl = if short.len() > 36 { &short[..36] } else { short };
+                            let short_lbl: String = short.chars().take(36).collect();
                             format!("✨ Rewrote prompt using local AI ({short_lbl}){bypass}")
                         } else {
                             format!("Expanded prompt via {}{bypass}", r.source)
@@ -1463,6 +1506,7 @@ fn execute_command(base: &str, tok: &str, cmd: ApiCommand, tx: &Sender<ApiEvent>
                 Ok(f) => f,
                 Err(e) => {
                     emit_err(tx, format!("Cannot read photo: {e}"));
+                    let _ = tx.send(ApiEvent::ActionDone("save_cast".into()));
                     return;
                 }
             };
@@ -1471,6 +1515,7 @@ fn execute_command(base: &str, tok: &str, cmd: ApiCommand, tx: &Sender<ApiEvent>
                     Ok(f) => f,
                     Err(e) => {
                         emit_err(tx, format!("Cannot read voice clip: {e}"));
+                        let _ = tx.send(ApiEvent::ActionDone("save_cast".into()));
                         return;
                     }
                 };

@@ -35,7 +35,8 @@ def main() -> None:
     else:
         from clipforge.web_server import app
 
-        url = f"http://{args.host}:{args.port}"
+        browser_host = "127.0.0.1" if args.host in ("0.0.0.0", "::", "") else args.host
+        url = f"http://{browser_host}:{args.port}"
         if not args.no_browser:
             threading.Thread(target=_open_browser_delayed, args=(url,), daemon=True).start()
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")

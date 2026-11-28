@@ -350,6 +350,7 @@ def extract_archive_safe(
     archive_path: Path,
     dest_dir: Path,
     *,
+    archive_name: str | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
     stop_check: Callable[[], bool] | None = None,
 ) -> list[Path]:
@@ -357,7 +358,8 @@ def extract_archive_safe(
     dest_root = dest_dir.resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
     extracted: list[Path] = []
-    low = archive_path.name.lower()
+    raw_name = (archive_name or archive_path.name).lower()
+    low = raw_name[:-5] if raw_name.endswith(".part") else raw_name
 
     if low.endswith(".zip"):
         with zipfile.ZipFile(archive_path, "r") as zf:
@@ -673,6 +675,7 @@ class DownloadCenter:
             "  upscale_models: upscale_models\n"
             "  embeddings: embeddings\n"
             "  audio_encoders: audio_encoders\n"
+            "  frame_interpolation: frame_interpolation\n"
         )
         yaml_path.write_text(content, encoding="utf-8")
         return yaml_path
@@ -905,11 +908,11 @@ class DownloadCenter:
         if not self._shutdown_when_done or self._shutdown_deadline is not None:
             return
         has_live = any(t.status in LIVE_STATUSES or t.worker_active for t in self._tasks.values())
-        has_failed = any(t.status == "failed" for t in self._tasks.values())
+        has_interrupted = any(t.status in ("failed", "paused", "canceled") for t in self._tasks.values())
         if has_live:
             return
-        if has_failed:
-            # Safety: auto-disarm on failures so the user can inspect errors
+        if has_interrupted:
+            # Safety: auto-disarm on failures, pauses, or cancellations so the PC never shuts down unexpectedly
             self._shutdown_when_done = False
             return
         if self._session_completed_count > 0:
@@ -1564,6 +1567,7 @@ class DownloadCenter:
 
         server_sha256 = expected_sha256
         exact_expected = expected_file_size
+        has_exact_cl = False
 
         with httpx.Client(follow_redirects=True, timeout=httpx.Timeout(30.0, read=60.0)) as client:
             with client.stream("GET", url, headers=req_headers) as resp:
@@ -1574,6 +1578,7 @@ class DownloadCenter:
                     )
                 if resp.status_code == 416 and part.exists() and part.stat().st_size > 0:
                     exact_expected = part.stat().st_size
+                    has_exact_cl = True
                 else:
                     if resp.status_code not in (200, 206):
                         raise RuntimeError(f"HTTP {resp.status_code} downloading {dest.name}")
@@ -1585,6 +1590,7 @@ class DownloadCenter:
                     cl = int(resp.headers.get("content-length") or 0)
                     if cl > 0:
                         exact_expected = resume_pos + cl
+                        has_exact_cl = True
                         with self._lock:
                             if task.total_files <= 1:
                                 task.total_bytes = exact_expected
@@ -1656,7 +1662,7 @@ class DownloadCenter:
 
             ok, verify_algo, detail, computed_digest = verify_downloaded_file(
                 part,
-                expected_size=exact_expected if exact_expected > 0 else 0,
+                expected_size=exact_expected if (has_exact_cl and exact_expected > 0) else 0,
                 expected_sha256=server_sha256,
                 logical_name=dest.name,
                 progress_cb=_vprog,
@@ -1697,6 +1703,7 @@ class DownloadCenter:
             extracted = extract_archive_safe(
                 part,
                 dest.parent,
+                archive_name=dest.name,
                 progress_cb=_eprog,
                 stop_check=lambda: task.cancel_event.is_set() or task.pause_event.is_set(),
             )

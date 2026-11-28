@@ -78,6 +78,8 @@ impl BackendHandle {
         let mut healthy = false;
         while Instant::now() < deadline {
             if let Ok(Some(exit)) = child.try_wait() {
+                #[cfg(windows)]
+                close_job_handle(job_handle);
                 return Err(format!(
                     "ClipForge backend ({label}) exited early with status {exit}."
                 ));
@@ -94,6 +96,8 @@ impl BackendHandle {
         if !healthy {
             let _ = child.kill();
             let _ = child.wait();
+            #[cfg(windows)]
+            close_job_handle(job_handle);
             return Err(format!(
                 "ClipForge backend ({label}) did not become healthy on {base_url} within 25s."
             ));
@@ -234,7 +238,8 @@ fn build_backend_command(repo_root: &Path, port: u16, token: &str) -> Result<(Co
             .arg(&port_str)
             .arg("--no-browser")
             .current_dir(repo_root)
-            .env("CLIPFORGE_SESSION_TOKEN", token);
+            .env("CLIPFORGE_SESSION_TOKEN", token)
+            .env("PYTHONUTF8", "1");
         return Ok((cmd, cand.display().to_string()));
     }
 
@@ -258,6 +263,15 @@ fn build_backend_command(repo_root: &Path, port: u16, token: &str) -> Result<(Co
         "Could not locate ClipForge backend (.venv or dist/ClipForge) under {}",
         repo_root.display()
     ))
+}
+
+#[cfg(windows)]
+fn close_job_handle(job_handle: isize) {
+    if job_handle != 0 {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(job_handle as _);
+        }
+    }
 }
 
 #[cfg(windows)]
