@@ -234,20 +234,56 @@ def clean_pyinstaller_env(base_env: dict[str, str] | None = None) -> dict[str, s
     return clean_env
 
 
+def _is_comfyui_dir(path: Path) -> bool:
+    """Return True if `path` looks like a genuine ComfyUI checkout (has main.py + folder_paths.py)."""
+    try:
+        return (path / "main.py").is_file() and (
+            (path / "folder_paths.py").is_file() or (path / "comfy").is_dir()
+        )
+    except OSError:
+        return False
+
+
 def resolve_default_comfyui_dir() -> Path:
-    """Resolve the local ComfyUI installation directory from env var or OS-native defaults."""
+    """Resolve the local ComfyUI installation directory from env var or OS-native defaults.
+
+    Never defaults to a non-existent drive letter on Windows.
+    """
     env_dir = os.environ.get("CLIPFORGE_COMFYUI_DIR", "").strip()
     if env_dir:
         return Path(env_dir).expanduser()
 
     home = Path.home()
     if IS_WINDOWS:
-        candidates = [
+        candidates: list[Path] = [
             Path(r"E:\ComfyUI"),
             Path(r"C:\ComfyUI"),
+            Path(r"D:\ComfyUI"),
             home / "ComfyUI",
+            home / "AppData" / "Local" / "Programs" / "ComfyUI",
         ]
-        default_dir = Path(r"E:\ComfyUI")
+        # Also discover ComfyUI inside Desktop / Codex Projects / Documents / workspace sibling dirs
+        search_parents = [
+            home / "Desktop",
+            home / "Desktop" / "Codex Projects",
+            home / "Documents",
+            Path.cwd().parent,
+        ]
+        for sp in search_parents:
+            try:
+                if not sp.exists() or not sp.is_dir():
+                    continue
+                for child in sorted(sp.iterdir()):
+                    if not child.is_dir():
+                        continue
+                    if "comfy" in child.name.lower():
+                        candidates.append(child)
+                        candidates.append(child / "ComfyUI")
+            except OSError:
+                continue
+
+        # Never pick a fallback drive that doesn't exist on this PC
+        default_dir = Path(r"E:\ComfyUI") if Path("E:\\").exists() else (home / "ComfyUI")
     else:
         candidates = [
             home / "CreationTools" / "ComfyUI",
@@ -258,12 +294,29 @@ def resolve_default_comfyui_dir() -> Path:
         ]
         default_dir = home / "ComfyUI"
 
-    for cand in candidates:
-        if (cand / "main.py").exists():
+    seen: set[str] = set()
+    unique_cands: list[Path] = []
+    for c in candidates:
+        k = str(c).lower() if IS_WINDOWS else str(c)
+        if k not in seen:
+            seen.add(k)
+            unique_cands.append(c)
+
+    for cand in unique_cands:
+        if _is_comfyui_dir(cand):
             return cand
-    for cand in candidates:
-        if cand.exists():
-            return cand
+    for cand in unique_cands:
+        try:
+            if cand.exists() and (cand / "models").is_dir():
+                return cand
+        except OSError:
+            continue
+    for cand in unique_cands:
+        try:
+            if cand.exists():
+                return cand
+        except OSError:
+            continue
     return default_dir
 
 

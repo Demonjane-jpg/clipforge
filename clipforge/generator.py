@@ -1006,7 +1006,10 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
                 "repo_id": "Kim2091/UltraSharp",
                 "remote_path": "4x-UltraSharp.pth",
                 "local_rel": "models/upscale_models/4x-UltraSharp.pth",
-                "alt_local_rels": ["models/upscale_models/RealESRGAN_x4plus.pth"],
+                "alt_local_rels": [
+                    "models/upscale_models/4x-UltraSharp.safetensors",
+                    "models/upscale_models/RealESRGAN_x4plus.pth",
+                ],
                 "size_gb": 0.06,
             },
         ],
@@ -1323,10 +1326,13 @@ def resolve_auto_model(
     return priority[0]
 
 
-def get_starter_packs(comfy_dir: Path = COMFYUI_DIR) -> list[dict[str, Any]]:
+def get_starter_packs(
+    comfy_dir: Path = COMFYUI_DIR,
+    avail: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Return 1-click GPU-matched Starter Packs with deduplicated download sizes and readiness."""
     vram_mb = int(detect_gpu_info().get("vram_mb") or 0)
-    avail = get_model_availability(comfy_dir)
+    avail = avail if avail is not None else get_model_availability(comfy_dir)
 
     pack_defs = [
         {
@@ -2203,7 +2209,10 @@ def get_model_availability(comfy_dir: Path = COMFYUI_DIR) -> dict[str, dict[str,
 
 def is_comfyui_reachable(base_url: str = COMFYUI_URL) -> bool:
     try:
-        r = httpx.get(f"{base_url}/system_stats", timeout=1.5)
+        parsed = urlparse(base_url)
+        is_local = (parsed.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+        t_out = 0.35 if is_local else 1.5
+        r = httpx.get(f"{base_url}/system_stats", timeout=t_out)
         return r.status_code == 200
     except Exception:
         return False

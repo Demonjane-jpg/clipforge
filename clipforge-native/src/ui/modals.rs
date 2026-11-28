@@ -607,36 +607,88 @@ fn render_models_modal(app: &mut ClipForgeApp, ctx: &egui::Context) {
 
             egui::ScrollArea::vertical().id_salt("models_modal_scroll").show(ui, |ui| match app.models_modal_tab {
                 0 => {
-                    for pack in &starter_packs {
+                    let available_packs: Vec<_> = starter_packs.iter().filter(|p| !p.ready).collect();
+                    let installed_packs: Vec<_> = starter_packs.iter().filter(|p| p.ready).collect();
+
+                    if available_packs.is_empty() && !starter_packs.is_empty() {
                         card_frame().show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.set_max_width((ui.available_width() - 155.0).max(240.0));
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new(&pack.title).strong().size(12.5).color(Color32::WHITE));
-                                        badge(
-                                            ui,
-                                            &pack.badge,
-                                            if pack.recommended { ACCENT_BLUE } else { ACCENT_PURPLE },
-                                        );
+                            ui.label(
+                                RichText::new("✓ All Starter Packs are already installed and ready!")
+                                    .strong()
+                                    .size(12.5)
+                                    .color(ACCENT_GREEN),
+                            );
+                        });
+                        ui.add_space(6.0);
+                    } else {
+                        for pack in &available_packs {
+                            card_frame().show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width((ui.available_width() - 155.0).max(240.0));
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(RichText::new(&pack.title).strong().size(12.5).color(Color32::WHITE));
+                                            badge(
+                                                ui,
+                                                &pack.badge,
+                                                if pack.recommended { ACCENT_BLUE } else { ACCENT_PURPLE },
+                                            );
+                                        });
+                                        ui.label(RichText::new(&pack.description).size(11.0).color(TEXT_MUTED));
+                                        if pack.ready_count > 0 {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}/{} engines already installed · {:.1} GB remaining",
+                                                    pack.ready_count, pack.total_models, pack.missing_gb
+                                                ))
+                                                .size(10.0)
+                                                .color(ACCENT_CYAN),
+                                            );
+                                        }
                                     });
-                                    ui.label(RichText::new(&pack.description).size(11.0).color(TEXT_MUTED));
-                                });
-                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                    if pack.ready {
-                                        badge(ui, "✓ Installed", ACCENT_GREEN);
-                                    } else if pack.downloading {
-                                        badge(ui, "⬇ Downloading...", ACCENT_AMBER);
-                                    } else if ui
-                                        .add(primary_button(&format!("⬇ Install ({:.1} GB)", pack.missing_gb)))
-                                        .clicked()
-                                    {
-                                        app.api.send(ApiCommand::DownloadStarterPack(pack.id.clone()));
-                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                        if pack.downloading {
+                                            if ui.small_button("View").clicked() {
+                                                app.show_downloads_popover = true;
+                                                app.show_hardware_popover = false;
+                                            }
+                                            badge(ui, "⬇ Downloading...", ACCENT_AMBER);
+                                        } else if ui
+                                            .add(primary_button(&format!("⬇ Install ({:.1} GB)", pack.missing_gb)))
+                                            .clicked()
+                                        {
+                                            app.api.send(ApiCommand::DownloadStarterPack(pack.id.clone()));
+                                        }
+                                    });
                                 });
                             });
+                            ui.add_space(5.0);
+                        }
+                    }
+
+                    if !installed_packs.is_empty() {
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new(
+                            RichText::new(format!("✓ Installed Packs ({})", installed_packs.len()))
+                                .strong()
+                                .size(11.5)
+                                .color(ACCENT_GREEN),
+                        )
+                        .id_salt("installed_starter_packs_collapse")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for pack in &installed_packs {
+                                card_frame_soft().show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&pack.title).strong().size(11.5).color(TEXT_PRIMARY));
+                                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                            badge(ui, "✓ Installed", ACCENT_GREEN);
+                                        });
+                                    });
+                                });
+                                ui.add_space(4.0);
+                            }
                         });
-                        ui.add_space(5.0);
                     }
                 }
                 1 => render_model_cards(app, ui, &["image"]),

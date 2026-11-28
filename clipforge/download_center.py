@@ -43,6 +43,17 @@ TERMINAL_STATUSES = frozenset({"completed", "canceled", "failed"})
 
 
 def _is_network_exception(exc: BaseException) -> bool:
+    if isinstance(
+        exc,
+        (
+            FileNotFoundError,
+            PermissionError,
+            IsADirectoryError,
+            NotADirectoryError,
+            FileExistsError,
+        ),
+    ):
+        return False
     return isinstance(
         exc,
         (
@@ -50,9 +61,19 @@ def _is_network_exception(exc: BaseException) -> bool:
             httpx.TimeoutException,
             ConnectionError,
             TimeoutError,
-            OSError,
         ),
     )
+
+
+def _drive_anchor_exists(path_str: str) -> bool:
+    if not path_str:
+        return False
+    try:
+        p = Path(path_str).expanduser()
+        anchor = p.anchor
+        return Path(anchor).exists() if anchor else True
+    except OSError:
+        return False
 
 
 def _extract_hf_sha256(headers: httpx.Headers) -> str | None:
@@ -717,6 +738,14 @@ class DownloadCenter:
                 if not isinstance(t_raw, dict) or not t_raw.get("id"):
                     continue
                 task = DownloadTask.from_persist_dict(t_raw)
+                # Auto-heal stale destination paths on missing Windows drives (e.g. old E:\ComfyUI default)
+                if task.kind in ("model", "dependency", "civitai") and task.destination_dir and not _drive_anchor_exists(task.destination_dir):
+                    eff = self.get_effective_root_dir()
+                    task.destination_dir = str(eff)
+                    if task.kind == "civitai" and task.payload.get("target_subdir") and task.payload.get("filename"):
+                        tdir = (eff / "models" / task.payload["target_subdir"]).resolve()
+                        task.destination_dir = str(tdir)
+                        task.dest_paths = [str(tdir / task.payload["filename"])]
                 if task.status in LIVE_STATUSES:
                     if self.settings.auto_resume_on_startup:
                         task.status = "queued"
@@ -1699,6 +1728,11 @@ class DownloadCenter:
             files = [f for f in files if f["local_rel"] in allowed]
 
         root_dir = Path(task.destination_dir) if task.destination_dir else self.get_effective_root_dir()
+        if not _drive_anchor_exists(str(root_dir)):
+            root_dir = self.get_effective_root_dir()
+            with self._lock:
+                task.destination_dir = str(root_dir)
+                task.add_log(f"Re-targeted download destination to available folder: {root_dir}", "warning", "downloading")
         hf_token = os.environ.get("HF_TOKEN")
         base_headers = {"User-Agent": "ClipForge/1.0"}
         if hf_token:

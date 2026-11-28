@@ -94,16 +94,20 @@ fn render_starter_pack_banner(app: &mut ClipForgeApp, ui: &mut egui::Ui) {
         .models
         .values()
         .any(|m| m.kind == "image" && m.ready);
-    if any_img_ready || app.gen_status.models.is_empty() {
+    let any_pack_ready = app.gen_status.starter_packs.iter().any(|p| p.ready);
+    if any_img_ready || any_pack_ready || app.gen_status.models.is_empty() {
         return;
     }
     let rec_pack = app
         .gen_status
         .starter_packs
         .iter()
-        .find(|p| p.recommended)
-        .or_else(|| app.gen_status.starter_packs.first())
+        .find(|p| p.recommended && !p.ready)
+        .or_else(|| app.gen_status.starter_packs.iter().find(|p| !p.ready))
         .cloned();
+    let Some(pack) = rec_pack else {
+        return;
+    };
 
     Frame::new()
         .fill(Color32::from_rgb(24, 34, 58))
@@ -112,27 +116,30 @@ fn render_starter_pack_banner(app: &mut ClipForgeApp, ui: &mut egui::Ui) {
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
             ui.label(RichText::new("🚀 Quick Setup (One-Time Download)").size(13.0).strong().color(Color32::WHITE));
-            if let Some(pack) = rec_pack {
-                ui.label(
-                    RichText::new("Download the recommended pack for your graphics card so you can generate photos & videos offline.")
-                        .size(11.0)
-                        .color(TEXT_MUTED),
-                );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if pack.downloading {
-                        badge(ui, "⬇ Downloading Pack...", ACCENT_AMBER);
-                    } else if ui
-                        .add(primary_button(&format!("⬇ Install Recommended ({:.1} GB)", pack.missing_gb)))
-                        .clicked()
-                    {
-                        app.api.send(ApiCommand::DownloadStarterPack(pack.id.clone()));
+            ui.label(
+                RichText::new("Download the recommended pack for your graphics card so you can generate photos & videos offline.")
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if pack.downloading {
+                    let pct = app.gen_status.downloads.pct;
+                    badge(ui, &format!("⬇ Downloading Pack ({pct:.0}%)"), ACCENT_AMBER);
+                    if ui.small_button("View Details").clicked() {
+                        app.show_downloads_popover = true;
+                        app.show_hardware_popover = false;
                     }
-                    if ui.button("✨ Get Styles").clicked() {
-                        app.show_civitai_modal = true;
-                    }
-                });
-            }
+                } else if ui
+                    .add(primary_button(&format!("⬇ Install Recommended ({:.1} GB)", pack.missing_gb)))
+                    .clicked()
+                {
+                    app.api.send(ApiCommand::DownloadStarterPack(pack.id.clone()));
+                }
+                if ui.button("✨ Get Styles").clicked() {
+                    app.show_civitai_modal = true;
+                }
+            });
         });
     ui.add_space(8.0);
 }

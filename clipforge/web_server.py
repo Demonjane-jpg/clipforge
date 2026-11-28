@@ -11,6 +11,7 @@ import re
 import secrets
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -117,15 +118,87 @@ def _cached_voice_status() -> dict[str, Any]:
     return _voice_status_cache["val"]
 
 
+_director_refresh_lock = threading.Lock()
+_director_refresh_inflight = False
+_comfy_reach_cache: dict[str, Any] = {"ts": 0.0, "val": False}
+_comfy_reach_inflight = False
+
+
+def _default_director_stub(pull_st: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "available": False,
+        "endpoint": None,
+        "ollama_root": None,
+        "is_ollama": False,
+        "is_lmstudio": False,
+        "can_auto_start_lms": False,
+        "models": [],
+        "model_details": [],
+        "has_uncensored": False,
+        "recommended_model": None,
+        "recommended_uncensored_pull": "dolphin-llama3:8b",
+        "pull": pull_st,
+    }
+
+
+def _trigger_director_bg_refresh() -> None:
+    global _director_refresh_inflight
+    with _director_refresh_lock:
+        if _director_refresh_inflight:
+            return
+        _director_refresh_inflight = True
+
+    def _run() -> None:
+        global _director_refresh_inflight
+        try:
+            val = discover_local_llm()
+            _director_status_cache["val"] = val
+            _director_status_cache["ts"] = time.monotonic()
+        except Exception:
+            pass
+        finally:
+            with _director_refresh_lock:
+                _director_refresh_inflight = False
+
+    threading.Thread(target=_run, name="clipforge-director-probe", daemon=True).start()
+
+
+def _cached_comfyui_reachable() -> bool:
+    global _comfy_reach_inflight
+    now = time.monotonic()
+    if (now - _comfy_reach_cache["ts"]) <= 2.5:
+        return bool(_comfy_reach_cache["val"])
+    if not _comfy_reach_inflight:
+        _comfy_reach_inflight = True
+
+        def _probe() -> None:
+            global _comfy_reach_inflight
+            try:
+                _comfy_reach_cache["val"] = is_comfyui_reachable()
+                _comfy_reach_cache["ts"] = time.monotonic()
+            finally:
+                _comfy_reach_inflight = False
+
+        threading.Thread(target=_probe, name="clipforge-comfy-probe", daemon=True).start()
+    return bool(_comfy_reach_cache["val"])
+
+
 def _cached_director_status(force: bool = False) -> dict[str, Any]:
     now = time.monotonic()
     pull_st = ollama_pull_manager.get_state()
     ttl = 2.0 if pull_st.get("status") == "pulling" else 15.0
-    if force or _director_status_cache["val"] is None or (now - _director_status_cache["ts"]) > ttl:
+    if force:
         _director_status_cache["val"] = discover_local_llm()
         _director_status_cache["ts"] = now
-    else:
-        _director_status_cache["val"]["pull"] = pull_st
+        return _director_status_cache["val"]
+
+    if _director_status_cache["val"] is None:
+        _trigger_director_bg_refresh()
+        return _default_director_stub(pull_st)
+
+    if (now - _director_status_cache["ts"]) > ttl:
+        _trigger_director_bg_refresh()
+    _director_status_cache["val"]["pull"] = pull_st
     return _director_status_cache["val"]
 
 # Cryptographic per-process CSRF/session token (honors pre-shared CLIPFORGE_SESSION_TOKEN for native desktop shell)
@@ -264,6 +337,8 @@ async def lifespan(_app: FastAPI):
     await asyncio.to_thread(download_center.restore_from_disk)
     hardware_monitor.configure_workspace(engine.workspace_dir)
     hardware_monitor.start()
+    _trigger_director_bg_refresh()
+    _cached_comfyui_reachable()
     watcher_task = asyncio.create_task(_watch_project_file())
     try:
         yield
@@ -1997,21 +2072,22 @@ async def api_list_checkpoints() -> dict[str, Any]:
 @app.post("/api/starter-pack/{pack_id}/download")
 async def api_download_starter_pack(pack_id: str) -> dict[str, Any]:
     download_center.configure_workspace(engine.workspace_dir, COMFYUI_DIR)
-    packs = await asyncio.to_thread(get_starter_packs, COMFYUI_DIR)
+    avail = await asyncio.to_thread(get_model_availability)
+    packs = await asyncio.to_thread(get_starter_packs, COMFYUI_DIR, avail)
     pack = next((p for p in packs if p["id"] == pack_id), None)
     if not pack:
         raise HTTPException(status_code=404, detail=f"Unknown starter pack '{pack_id}'.")
-    avail = await asyncio.to_thread(get_model_availability)
     started: list[str] = []
     for mid in pack["model_ids"]:
         if mid in MODEL_SPECS and not avail.get(mid, {}).get("ready"):
             await asyncio.to_thread(download_center.enqueue_model, mid)
             started.append(mid)
+    fresh_models = await asyncio.to_thread(get_model_availability)
     return {
         "pack_id": pack_id,
         "started_models": started,
-        "starter_packs": await asyncio.to_thread(get_starter_packs, COMFYUI_DIR),
-        "models": await asyncio.to_thread(get_model_availability),
+        "starter_packs": await asyncio.to_thread(get_starter_packs, COMFYUI_DIR, fresh_models),
+        "models": fresh_models,
     }
 
 
@@ -2482,22 +2558,40 @@ async def api_hardware_clear_benchmarks() -> dict[str, Any]:
 
 @app.get("/api/generate/status")
 async def api_generate_status() -> dict[str, Any]:
-    running = await asyncio.to_thread(is_comfyui_reachable)
-    models = await asyncio.to_thread(get_model_availability)
-    gallery = await asyncio.to_thread(_list_image_gallery)
-    videos = await asyncio.to_thread(_list_video_gallery)
-    audio_tracks = await asyncio.to_thread(_list_audio_gallery)
-    ref_images = await asyncio.to_thread(_list_ref_images)
-    gpu = await asyncio.to_thread(detect_gpu_info)
-    cast = await asyncio.to_thread(get_cast_manager().list_members)
-    voice_st = await asyncio.to_thread(_cached_voice_status)
-    director_st = await asyncio.to_thread(_cached_director_status, False)
-    loras = await asyncio.to_thread(list_available_loras, COMFYUI_DIR, _lora_triggers_file())
-    checkpoints = await asyncio.to_thread(list_custom_checkpoints, COMFYUI_DIR)
-    starter_packs = await asyncio.to_thread(get_starter_packs, COMFYUI_DIR)
-    civitai_key = await asyncio.to_thread(get_civitai_key_status, engine.workspace_dir)
-    downloads_summary = await asyncio.to_thread(_build_downloads_summary)
-    hw_snapshot = await asyncio.to_thread(hardware_monitor.get_snapshot, include_compatibility=False)
+    (
+        running,
+        models,
+        gallery,
+        videos,
+        audio_tracks,
+        ref_images,
+        gpu,
+        cast,
+        voice_st,
+        director_st,
+        loras,
+        checkpoints,
+        civitai_key,
+        downloads_summary,
+        hw_snapshot,
+    ) = await asyncio.gather(
+        asyncio.to_thread(_cached_comfyui_reachable),
+        asyncio.to_thread(get_model_availability),
+        asyncio.to_thread(_list_image_gallery),
+        asyncio.to_thread(_list_video_gallery),
+        asyncio.to_thread(_list_audio_gallery),
+        asyncio.to_thread(_list_ref_images),
+        asyncio.to_thread(detect_gpu_info),
+        asyncio.to_thread(get_cast_manager().list_members),
+        asyncio.to_thread(_cached_voice_status),
+        asyncio.to_thread(_cached_director_status, False),
+        asyncio.to_thread(list_available_loras, COMFYUI_DIR, _lora_triggers_file()),
+        asyncio.to_thread(list_custom_checkpoints, COMFYUI_DIR),
+        asyncio.to_thread(get_civitai_key_status, engine.workspace_dir),
+        asyncio.to_thread(_build_downloads_summary),
+        asyncio.to_thread(hardware_monitor.get_snapshot, include_compatibility=False),
+    )
+    starter_packs = await asyncio.to_thread(get_starter_packs, COMFYUI_DIR, models)
     return {
         "comfyui_url": COMFYUI_URL,
         "comfyui_dir": str(COMFYUI_DIR),

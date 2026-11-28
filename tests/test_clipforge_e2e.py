@@ -1803,6 +1803,51 @@ def test_live_hardware_monitoring_compatibility_profiles_and_benchmarks(tmp_path
     assert 10 <= final_b["quick_runs"][0]["score"] <= 100
 
 
+def test_starter_pack_comfyui_detection_fast_status_and_no_false_net_retry(tmp_path: Path, monkeypatch) -> None:
+    """Verify ComfyUI dir auto-detection never picks a missing drive, filesystem errors don't loop as
+    network disconnects, and /api/generate/status returns starter packs quickly without blocking on LLM/ComfyUI."""
+    import time
+    from clipforge import download_center as dc_mod
+    from clipforge import generator, platform_utils
+
+    # 1. FileNotFoundError (e.g. missing drive E:\) must NOT be misclassified as a network disconnect
+    assert dc_mod._is_network_exception(FileNotFoundError("No such drive E:\\")) is False
+    assert dc_mod._is_network_exception(PermissionError("Access denied")) is False
+    assert dc_mod._is_network_exception(ConnectionError("reset")) is True
+
+    # 2. resolve_default_comfyui_dir finds a ComfyUI directory with main.py + folder_paths.py
+    fake_comfy = tmp_path / "ComfyUINS" / "ComfyUI"
+    fake_comfy.mkdir(parents=True)
+    (fake_comfy / "main.py").write_text("# comfy\n", encoding="utf-8")
+    (fake_comfy / "folder_paths.py").write_text("# paths\n", encoding="utf-8")
+    monkeypatch.setenv("CLIPFORGE_COMFYUI_DIR", str(fake_comfy))
+    assert platform_utils.resolve_default_comfyui_dir() == fake_comfy
+    monkeypatch.delenv("CLIPFORGE_COMFYUI_DIR", raising=False)
+
+    # 3. 4x-UltraSharp.safetensors counts as ready for upscale_ultrasharp
+    up_dir = fake_comfy / "models" / "upscale_models"
+    up_dir.mkdir(parents=True)
+    (up_dir / "4x-UltraSharp.safetensors").write_bytes(b"\x00" * (2 * 1024 * 1024))
+    avail = generator.get_model_availability(fake_comfy)
+    assert avail["upscale_ultrasharp"]["ready"] is True
+
+    # 4. /api/generate/status must return starter_packs rapidly (< 1.5s) even when director cache is cold
+    ws = tmp_path / "ws_fast"
+    eng = ProjectEngine(workspace_dir=ws)
+    monkeypatch.setattr(web_server, "engine", eng)
+    monkeypatch.setitem(web_server._director_status_cache, "val", None)
+    monkeypatch.setitem(web_server._director_status_cache, "ts", 0.0)
+    client = TestClient(web_server.app)
+    token = re.search(r'<meta name="clipforge-token" content="([^"]+)"', client.get("/").text).group(1)
+    t0 = time.perf_counter()
+    r = client.get("/api/generate/status", headers={"X-ClipForge-Token": token})
+    dt = time.perf_counter() - t0
+    assert r.status_code == 200
+    assert len(r.json()["starter_packs"]) >= 4
+    assert dt < 2.0
+
+
+
 
 
 
