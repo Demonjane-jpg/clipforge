@@ -4967,6 +4967,41 @@ class GenerationJobManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._jobs: dict[str, GenerationJob] = {}
+        self._queue_paused: bool = False
+        self._auto_paused_reason: str | None = None
+
+    def pause_queue(self, reason: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            self._queue_paused = True
+            self._auto_paused_reason = reason
+            return {"queue_paused": True, "reason": self._auto_paused_reason}
+
+    def resume_queue(self) -> dict[str, Any]:
+        with self._lock:
+            self._queue_paused = False
+            self._auto_paused_reason = None
+            return {"queue_paused": False, "reason": None}
+
+    def get_queue_state(self) -> dict[str, Any]:
+        with self._lock:
+            return {"queue_paused": self._queue_paused, "reason": self._auto_paused_reason}
+
+    def check_vram_queue_guard(self, vram_pct: float | None, threshold: float, enabled: bool) -> dict[str, Any]:
+        """Auto-pause queue under high VRAM pressure and auto-resume once VRAM recovers by 8%."""
+        with self._lock:
+            if not enabled or vram_pct is None:
+                if self._auto_paused_reason and "VRAM" in self._auto_paused_reason:
+                    self._queue_paused = False
+                    self._auto_paused_reason = None
+                return {"queue_paused": self._queue_paused, "reason": self._auto_paused_reason}
+            if vram_pct >= threshold and not self._queue_paused:
+                self._queue_paused = True
+                self._auto_paused_reason = f"Auto-paused: VRAM at {vram_pct:.0f}% (threshold {threshold:.0f}%)"
+            elif self._queue_paused and self._auto_paused_reason and "VRAM" in self._auto_paused_reason:
+                if vram_pct <= max(50.0, threshold - 8.0):
+                    self._queue_paused = False
+                    self._auto_paused_reason = None
+            return {"queue_paused": self._queue_paused, "reason": self._auto_paused_reason}
 
     def create(self, kind: str, model: str, prompt: str) -> GenerationJob:
         job = GenerationJob(id=f"gen_{uuid.uuid4().hex[:8]}", kind=kind, model=model, prompt=prompt)

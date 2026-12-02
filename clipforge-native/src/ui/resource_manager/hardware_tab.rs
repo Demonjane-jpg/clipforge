@@ -1,3 +1,4 @@
+use crate::api::ApiCommand;
 use crate::app::ClipForgeApp;
 use crate::models::{DetailedGpuItem, HardwareSnapshot};
 use crate::theme::*;
@@ -6,15 +7,35 @@ use crate::ui::resource_manager::{
     temp_color, truncate_str, vendor_color,
 };
 use egui::{Align, Color32, Layout, Rect, RichText, Sense, Vec2};
+use serde_json::json;
 
 pub fn render_hardware_tab(
     app: &mut ClipForgeApp,
     ui: &mut egui::Ui,
     hw: &HardwareSnapshot,
     compact: bool,
+    pending: &mut Vec<ApiCommand>,
 ) {
     let det = &hw.detailed_hardware;
     let mon = &hw.monitoring;
+
+    // Top Hardware Actions bar
+    ui.horizontal_wrapped(|ui| {
+        if ui.small_button("🔄 Recheck Hardware").clicked() {
+            pending.push(ApiCommand::RecheckHardware);
+        }
+        if ui.small_button("📋 Copy Hardware Specs").clicked() {
+            let gpu_s = &hw.specs.gpu_name;
+            let vram_s = hw.specs.vram_total_gb.map(|g| format!("{g:.1} GB")).unwrap_or_else(|| "N/A".into());
+            let cpu_s = &det.cpu.name;
+            let cores_s = det.cpu.physical_cores.map(|p| format!("{p}C/{}T", det.cpu.logical_threads)).unwrap_or_else(|| format!("{}T", det.cpu.logical_threads));
+            let ram_s = det.memory.total_gb.map(|g| format!("{g:.1} GB")).unwrap_or_else(|| "N/A".into());
+            let txt = format!("ClipForge Hardware Specs\nGPU: {gpu_s} ({vram_s})\nCPU: {cpu_s} ({cores_s})\nRAM: {ram_s}\nPlatform: {}", hw.specs.platform);
+            ui.ctx().copy_text(txt);
+            app.push_toast("Copied hardware specifications to clipboard.", crate::api::ToastKind::Info);
+        }
+    });
+    ui.add_space(6.0);
 
     // 1. Graphics Cards (expandable card per detected GPU)
     if det.gpus.is_empty() {
@@ -27,8 +48,9 @@ pub fn render_hardware_tab(
             );
         });
     } else {
+        let multi_gpu = det.gpus.len() > 1;
         for gpu in &det.gpus {
-            render_gpu_card(app, ui, gpu, hw, compact);
+            render_gpu_card(app, ui, gpu, hw, compact, multi_gpu, pending);
             ui.add_space(7.0);
         }
     }
@@ -278,6 +300,20 @@ pub fn render_hardware_tab(
                     if net.backend_latency_ms.is_some() { ACCENT_GREEN } else { TEXT_MUTED },
                 );
                 ui.end_row();
+
+                stat_cell(
+                    ui,
+                    "Session Down",
+                    &net.total_download_mb.map(|mb| if mb >= 1024.0 { format!("{:.2} GB", mb / 1024.0) } else { format!("{mb:.1} MB") }).unwrap_or_else(|| "Unavailable".into()),
+                    if net.total_download_mb.is_some() { TEXT_PRIMARY } else { TEXT_MUTED },
+                );
+                stat_cell(
+                    ui,
+                    "Session Up",
+                    &net.total_upload_mb.map(|mb| if mb >= 1024.0 { format!("{:.2} GB", mb / 1024.0) } else { format!("{mb:.1} MB") }).unwrap_or_else(|| "Unavailable".into()),
+                    if net.total_upload_mb.is_some() { TEXT_PRIMARY } else { TEXT_MUTED },
+                );
+                ui.end_row();
             });
     });
 }
@@ -288,6 +324,8 @@ fn render_gpu_card(
     gpu: &DetailedGpuItem,
     hw: &HardwareSnapshot,
     compact: bool,
+    multi_gpu: bool,
+    pending: &mut Vec<ApiCommand>,
 ) {
     let mon = &hw.monitoring;
     let key = format!("gpu_{}", gpu.index);
@@ -316,6 +354,14 @@ fn render_gpu_card(
             if gpu.is_primary {
                 badge(ui, "Selected", ACCENT_BLUE);
             }
+            let is_render = hw.settings.preferred_render_gpu_index == Some(gpu.index);
+            if is_render {
+                badge(ui, "Render GPU", ACCENT_PURPLE);
+            }
+            let is_excluded = hw.settings.excluded_gpu_indices.contains(&gpu.index);
+            if is_excluded {
+                badge(ui, "Excluded", ACCENT_AMBER);
+            }
             ui.label(
                 RichText::new(format!(
                     "GPU {} · {}",
@@ -325,6 +371,24 @@ fn render_gpu_card(
                 .size(9.5)
                 .color(TEXT_MUTED),
             );
+            if multi_gpu {
+                if !gpu.is_primary && ui.small_button("Use for Gen").clicked() {
+                    pending.push(ApiCommand::UpdateHardwareProfile(json!({ "preferred_gpu_index": gpu.index })));
+                }
+                if !is_render && ui.small_button("Use for Render").clicked() {
+                    pending.push(ApiCommand::UpdateHardwareProfile(json!({ "preferred_render_gpu_index": gpu.index })));
+                }
+                let ex_lbl = if is_excluded { "Include" } else { "Exclude" };
+                if ui.small_button(ex_lbl).clicked() {
+                    let mut next = hw.settings.excluded_gpu_indices.clone();
+                    if is_excluded {
+                        next.retain(|&x| x != gpu.index);
+                    } else {
+                        next.push(gpu.index);
+                    }
+                    pending.push(ApiCommand::UpdateHardwareProfile(json!({ "excluded_gpu_indices": next })));
+                }
+            }
         });
 
         if collapsed {

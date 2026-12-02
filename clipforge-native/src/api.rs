@@ -70,6 +70,9 @@ pub enum ApiCommand {
     PinModel { model_id: String, pinned: bool },
     CheckModelCompat(Value),
     ProcessAction { proc_id: String, action: String, confirmed: bool },
+    RecheckHardware,
+    ManageQueue(String),
+    ManageCustomProfile(Value),
     CleanTempStorage,
     RunDiagnostics,
     ExportDiagnostics { format: String, range: String },
@@ -929,6 +932,52 @@ fn execute_command(base: &str, tok: &str, cmd: ApiCommand, tx: &Sender<ApiEvent>
                         emit_ok(tx, msg);
                     } else {
                         let _ = tx.send(ApiEvent::Toast { message: msg, kind: ToastKind::Warning });
+                    }
+                    if let Some(h) = v.get("hardware") {
+                        if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(h.clone()) {
+                            let _ = tx.send(ApiEvent::HardwareUpdated(hw));
+                        }
+                    }
+                }
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::RecheckHardware => {
+            match post_json_val(base, tok, "/api/resources/recheck", &json!({}), 20) {
+                Ok(v) => {
+                    emit_ok(tx, "Re-probed hardware, acceleration backends, and dependencies.");
+                    if let Some(h) = v.get("hardware") {
+                        if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(h.clone()) {
+                            let _ = tx.send(ApiEvent::HardwareUpdated(hw));
+                        }
+                    }
+                }
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::ManageQueue(action) => {
+            match post_json_val(base, tok, "/api/resources/queue", &json!({ "action": action }), 15) {
+                Ok(v) => {
+                    let msg = if action == "pause" { "Generation queue paused." } else { "Generation queue resumed." };
+                    emit_ok(tx, msg);
+                    if let Some(h) = v.get("hardware") {
+                        if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(h.clone()) {
+                            let _ = tx.send(ApiEvent::HardwareUpdated(hw));
+                        }
+                    }
+                }
+                Err(e) => emit_err(tx, e),
+            }
+        }
+        ApiCommand::ManageCustomProfile(body) => {
+            match post_json_val(base, tok, "/api/resources/profiles/custom", &body, 15) {
+                Ok(v) => {
+                    let ok = v.get("result").and_then(|r| r.get("ok")).and_then(|b| b.as_bool()).unwrap_or(true);
+                    if ok {
+                        emit_ok(tx, "Updated performance profiles.");
+                    } else {
+                        let msg = v.get("result").and_then(|r| r.get("message")).and_then(|s| s.as_str()).unwrap_or("Profile action failed.").to_string();
+                        emit_err(tx, msg);
                     }
                     if let Some(h) = v.get("hardware") {
                         if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(h.clone()) {

@@ -545,6 +545,34 @@ pub struct HardwareHistorySeries {
     pub gpu_power: Vec<Option<f32>>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CustomProfileItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub vram_mode: String,
+    #[serde(default)]
+    pub reserve_vram_gb: f64,
+    #[serde(default)]
+    pub auto_free_after_job: bool,
+    #[serde(default)]
+    pub auto_free_vram_pct: f64,
+    #[serde(default)]
+    pub auto_free_idle_sec: u64,
+    #[serde(default)]
+    pub reserved_ram_gb: f64,
+    #[serde(default)]
+    pub max_concurrent_jobs: usize,
+    #[serde(default)]
+    pub enable_cpu_offload: bool,
+    #[serde(default)]
+    pub pause_queue_on_high_vram: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct HardwareProfileSettings {
     #[serde(default = "default_auto_str")]
@@ -561,6 +589,10 @@ pub struct HardwareProfileSettings {
     pub auto_free_idle_sec: u64,
     #[serde(default)]
     pub preferred_gpu_index: Option<usize>,
+    #[serde(default)]
+    pub preferred_render_gpu_index: Option<usize>,
+    #[serde(default)]
+    pub excluded_gpu_indices: Vec<usize>,
     #[serde(default = "default_reserved_ram_gb")]
     pub reserved_ram_gb: f64,
     #[serde(default = "default_one_usize")]
@@ -575,6 +607,8 @@ pub struct HardwareProfileSettings {
     pub min_free_disk_gb: f64,
     #[serde(default)]
     pub pinned_models: Vec<String>,
+    #[serde(default)]
+    pub custom_profiles: Vec<CustomProfileItem>,
 }
 
 fn default_auto_str() -> String { "auto".into() }
@@ -601,6 +635,8 @@ impl Default for HardwareProfileSettings {
             auto_free_vram_pct: 92.0,
             auto_free_idle_sec: 0,
             preferred_gpu_index: None,
+            preferred_render_gpu_index: None,
+            excluded_gpu_indices: Vec::new(),
             reserved_ram_gb: 8.0,
             max_concurrent_jobs: 1,
             pause_queue_on_high_vram: false,
@@ -608,6 +644,7 @@ impl Default for HardwareProfileSettings {
             max_cache_gb: 20.0,
             min_free_disk_gb: 15.0,
             pinned_models: Vec::new(),
+            custom_profiles: Vec::new(),
         }
     }
 }
@@ -660,6 +697,26 @@ pub struct MonitoringSettingsInfo {
     pub default_display_mode: String,
     #[serde(default = "default_true")]
     pub remember_layout: bool,
+    #[serde(default = "default_true")]
+    pub sensor_gpu: bool,
+    #[serde(default = "default_true")]
+    pub sensor_cpu: bool,
+    #[serde(default = "default_true")]
+    pub sensor_ram: bool,
+    #[serde(default = "default_true")]
+    pub sensor_storage: bool,
+    #[serde(default = "default_true")]
+    pub sensor_network: bool,
+    #[serde(default = "default_true")]
+    pub sensor_temp: bool,
+    #[serde(default = "default_true")]
+    pub sensor_power: bool,
+    #[serde(default = "default_true")]
+    pub sensor_fan: bool,
+    #[serde(default)]
+    pub graph_smoothing: bool,
+    #[serde(default)]
+    pub last_opened_tab: usize,
 }
 
 impl Default for MonitoringSettingsInfo {
@@ -688,6 +745,16 @@ impl Default for MonitoringSettingsInfo {
             reduced_motion: false,
             default_display_mode: "floating".into(),
             remember_layout: true,
+            sensor_gpu: true,
+            sensor_cpu: true,
+            sensor_ram: true,
+            sensor_storage: true,
+            sensor_network: true,
+            sensor_temp: true,
+            sensor_power: true,
+            sensor_fan: true,
+            graph_smoothing: false,
+            last_opened_tab: 0,
         }
     }
 }
@@ -850,6 +917,10 @@ pub struct DetailedNetworkInfo {
     pub download_mbps: Option<f64>,
     #[serde(default)]
     pub upload_mbps: Option<f64>,
+    #[serde(default)]
+    pub total_download_mb: Option<f64>,
+    #[serde(default)]
+    pub total_upload_mb: Option<f64>,
     #[serde(default)]
     pub clipforge_download_mbps: f64,
     #[serde(default)]
@@ -1055,6 +1126,10 @@ pub struct ResourceProcessesState {
     #[serde(default)]
     pub total_count: usize,
     #[serde(default)]
+    pub queue_paused: bool,
+    #[serde(default)]
+    pub queue_pause_reason: Option<String>,
+    #[serde(default)]
     pub items: Vec<ResourceProcessItem>,
 }
 
@@ -1068,6 +1143,8 @@ pub struct AccelBackendItem {
     pub status: String,
     #[serde(default)]
     pub detail: String,
+    #[serde(default = "default_true")]
+    pub relevant: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

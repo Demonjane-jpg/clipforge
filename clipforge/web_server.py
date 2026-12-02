@@ -611,6 +611,8 @@ class HardwareProfileRequest(BaseModel):
     auto_free_vram_pct: float | None = None
     auto_free_idle_sec: int | None = None
     preferred_gpu_index: int | None = None
+    preferred_render_gpu_index: int | None = None
+    excluded_gpu_indices: list[int] | None = None
     reserved_ram_gb: float | None = None
     max_concurrent_jobs: int | None = None
     pause_queue_on_high_vram: bool | None = None
@@ -627,6 +629,14 @@ class MonitoringSettingsRequest(BaseModel):
     reduce_when_idle: bool | None = None
     history_enabled: bool | None = None
     history_retention_hours: int | None = None
+    sensor_gpu: bool | None = None
+    sensor_cpu: bool | None = None
+    sensor_ram: bool | None = None
+    sensor_storage: bool | None = None
+    sensor_network: bool | None = None
+    sensor_temp: bool | None = None
+    sensor_power: bool | None = None
+    sensor_fan: bool | None = None
     warn_gpu_pct: float | None = None
     warn_vram_pct: float | None = None
     warn_cpu_pct: float | None = None
@@ -641,8 +651,23 @@ class MonitoringSettingsRequest(BaseModel):
     ring_metric: str | None = None
     density: str | None = None
     reduced_motion: bool | None = None
+    graph_smoothing: bool | None = None
     default_display_mode: str | None = None
     remember_layout: bool | None = None
+    last_opened_tab: int | None = None
+
+
+class QueueActionRequest(BaseModel):
+    action: str
+
+
+class CustomProfileRequest(BaseModel):
+    action: str
+    id: str | None = None
+    profile_id: str | None = None
+    label: str | None = None
+    description: str | None = None
+    profiles: list[dict[str, Any]] | None = None
 
 
 class ModelPinRequest(BaseModel):
@@ -2717,6 +2742,44 @@ async def api_resources_clear_history() -> dict[str, Any]:
     res = await asyncio.to_thread(rm.clear_history_and_events)
     snap = await asyncio.to_thread(rm.get_full_snapshot, include_compatibility=True)
     return {"result": res, "hardware": snap}
+
+
+@app.post("/api/resources/recheck")
+async def api_resources_recheck() -> dict[str, Any]:
+    rm = _sync_rm()
+    res = await asyncio.to_thread(rm.recheck_hardware)
+    snap = await asyncio.to_thread(rm.get_full_snapshot, include_compatibility=True)
+    return {"result": res, "hardware": snap}
+
+
+@app.post("/api/resources/queue")
+async def api_resources_queue(req: QueueActionRequest) -> dict[str, Any]:
+    rm = _sync_rm()
+    res = await asyncio.to_thread(rm.manage_queue, req.action)
+    snap = await asyncio.to_thread(rm.get_full_snapshot, include_compatibility=True)
+    return {"result": res, "hardware": snap}
+
+
+@app.post("/api/resources/profiles/custom")
+async def api_resources_custom_profile(req: CustomProfileRequest) -> dict[str, Any]:
+    rm = _sync_rm()
+    payload = {k: v for k, v in req.model_dump().items() if k != "action" and v is not None}
+    res = await asyncio.to_thread(hardware_monitor.manage_custom_profile, req.action, payload)
+    snap = await asyncio.to_thread(rm.get_full_snapshot, include_compatibility=True)
+    return {"result": res, "hardware": snap}
+
+
+@app.get("/api/resources/profiles/export")
+async def api_resources_export_profiles() -> Response:
+    import json as _json
+
+    _sync_rm()
+    data = _json.dumps({"custom_profiles": hardware_monitor.settings.custom_profiles}, indent=2)
+    return Response(
+        content=data,
+        media_type="application/json",
+        headers={"Content-Disposition": 'attachment; filename="clipforge-custom-profiles.json"'},
+    )
 
 
 @app.get("/api/generate/status")

@@ -2,7 +2,7 @@ use crate::api::ApiCommand;
 use crate::app::ClipForgeApp;
 use crate::models::{HardwareSnapshot, ModelCompatItem};
 use crate::theme::*;
-use crate::ui::resource_manager::{fmt_mem_gb, fmt_temp_opt, paint_multi_graph, truncate_str};
+use crate::ui::resource_manager::{fmt_mem_gb, fmt_temp_opt, paint_multi_graph_ex, truncate_str};
 use egui::{Align, Color32, Layout, RichText, Vec2};
 use serde_json::json;
 
@@ -18,17 +18,28 @@ pub fn render_compatibility_tab(
 ) {
     let mon = &hw.monitoring;
 
-    // 1. Acceleration Backends Matrix
+    // 1. Acceleration Backends Matrix (OS/Hardware-relevant by default, toggleable to all)
     card_frame_soft().show(ui, |ui| {
-        ui.label(RichText::new("Acceleration Backends").strong().size(11.8).color(Color32::WHITE));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Acceleration Backends").strong().size(11.8).color(Color32::WHITE));
+            ui.checkbox(&mut app.rm_show_all_backends, "Show all platforms");
+            if ui.small_button("🔄 Recheck").clicked() {
+                pending.push(ApiCommand::RecheckHardware);
+            }
+        });
         ui.add_space(4.0);
+        let visible_backends: Vec<_> = hw
+            .backends
+            .iter()
+            .filter(|b| app.rm_show_all_backends || b.relevant)
+            .collect();
         let cols = if compact { 1 } else { 2 };
         let cell_w = ((ui.available_width() - if cols > 1 { 16.0 } else { 0.0 }) / cols as f32).max(200.0);
         egui::Grid::new("rm_backends_grid")
             .num_columns(cols)
             .spacing(Vec2::new(12.0, 6.0))
             .show(ui, |ui| {
-                for (i, b) in hw.backends.iter().enumerate() {
+                for (i, b) in visible_backends.iter().enumerate() {
                     let col = match b.status.as_str() {
                         "Available" => ACCENT_GREEN,
                         "Not installed" | "CPU Only" | "Not detected" => ACCENT_AMBER,
@@ -102,6 +113,14 @@ pub fn render_compatibility_tab(
                     .fill(if app.rm_compat_batch == b { ACCENT_BLUE } else { BG_ELEVATED });
                 if ui.add(btn).clicked() {
                     app.rm_compat_batch = b;
+                }
+            }
+            ui.label(RichText::new("Frames:").size(9.8).color(TEXT_MUTED));
+            for fr in [25u32, 49, 81, 121] {
+                let btn = egui::Button::new(RichText::new(format!("{fr}")).size(9.8))
+                    .fill(if app.rm_compat_frames == fr { ACCENT_BLUE } else { BG_ELEVATED });
+                if ui.add(btn).clicked() {
+                    app.rm_compat_frames = fr;
                 }
             }
             ui.checkbox(&mut app.rm_compat_offload, "CPU Offload");
@@ -232,7 +251,7 @@ pub fn render_compatibility_tab(
 // Tab 6: Performance (Profiles, GPU Budget, Memory Mgmt, Scheduling, Storage, Benchmarks)
 // ---------------------------------------------------------------------------
 pub fn render_performance_tab(
-    _app: &mut ClipForgeApp,
+    app: &mut ClipForgeApp,
     ui: &mut egui::Ui,
     hw: &HardwareSnapshot,
     _compact: bool,
@@ -240,7 +259,7 @@ pub fn render_performance_tab(
 ) {
     let s = &hw.settings;
 
-    // 1. Performance Profiles
+    // 1. Performance Profiles (Built-in + Saved Custom Profiles)
     card_frame_soft().show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Performance Profiles").strong().size(12.0).color(Color32::WHITE));
@@ -272,11 +291,59 @@ pub fn render_performance_tab(
                     pending.push(ApiCommand::UpdateHardwareProfile(json!({ "profile": pid })));
                 }
             }
+            for cp in &s.custom_profiles {
+                let active = s.profile == cp.id;
+                let btn = egui::Button::new(RichText::new(format!("★ {}", cp.label)).size(10.2))
+                    .fill(if active { ACCENT_PURPLE } else { BG_ELEVATED });
+                if ui.add(btn).clicked() {
+                    pending.push(ApiCommand::UpdateHardwareProfile(json!({ "profile": cp.id })));
+                }
+            }
         });
         if let Some(meta) = hw.profiles.iter().find(|p| p.id == s.profile) {
             ui.add_space(4.0);
             ui.label(RichText::new(&meta.description).size(10.0).color(TEXT_MUTED));
+        } else if let Some(cp) = s.custom_profiles.iter().find(|p| p.id == s.profile) {
+            ui.add_space(4.0);
+            ui.label(RichText::new(&cp.description).size(10.0).color(TEXT_MUTED));
         }
+        ui.add_space(5.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.rm_new_profile_name)
+                    .desired_width(140.0)
+                    .hint_text("New custom profile name…"),
+            );
+            if ui.small_button("💾 Save Current").clicked() {
+                let lbl = app.rm_new_profile_name.trim().to_string();
+                if !lbl.is_empty() {
+                    pending.push(ApiCommand::ManageCustomProfile(json!({
+                        "action": "create",
+                        "label": lbl,
+                    })));
+                    app.rm_new_profile_name.clear();
+                }
+            }
+            if let Some(cp) = s.custom_profiles.iter().find(|p| p.id == s.profile) {
+                if ui.small_button("Duplicate").clicked() {
+                    pending.push(ApiCommand::ManageCustomProfile(json!({
+                        "action": "duplicate",
+                        "profile_id": cp.id,
+                    })));
+                }
+                if ui.small_button("🗑 Delete").clicked() {
+                    pending.push(ApiCommand::ManageCustomProfile(json!({
+                        "action": "delete",
+                        "profile_id": cp.id,
+                    })));
+                }
+            }
+            if ui.small_button("↺ Restore Defaults").clicked() {
+                pending.push(ApiCommand::ManageCustomProfile(json!({
+                    "action": "restore_defaults",
+                })));
+            }
+        });
     });
 
     ui.add_space(7.0);
@@ -482,7 +549,7 @@ pub fn render_diagnostics_tab(
             ui.label(RichText::new("Generation Resource History").strong().size(11.8).color(Color32::WHITE));
             if !compact {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for rk in ["session", "24h", "1h", "15m", "5m", "60s"] {
+                    for rk in ["session", "30d", "7d", "24h", "1h", "15m", "5m", "60s"] {
                         let act = app.rm_graph_range == rk;
                         let b = egui::Button::new(RichText::new(rk).size(9.5))
                             .fill(if act { ACCENT_BLUE } else { BG_ELEVATED });
@@ -497,7 +564,7 @@ pub fn render_diagnostics_tab(
         if compact {
             ui.add_space(3.0);
             ui.horizontal_wrapped(|ui| {
-                for rk in ["60s", "5m", "15m", "1h", "24h", "session"] {
+                for rk in ["60s", "5m", "15m", "1h", "24h", "7d", "30d", "session"] {
                     let act = app.rm_graph_range == rk;
                     let b = egui::Button::new(RichText::new(rk).size(9.5))
                         .fill(if act { ACCENT_BLUE } else { BG_ELEVATED });
@@ -514,7 +581,7 @@ pub fn render_diagnostics_tab(
         let vram_s = if s.vram_pct.len() >= 2 { &s.vram_pct } else { &hw.history.vram_pct };
         let cpu_s = if s.cpu_util.len() >= 2 { &s.cpu_util } else { &hw.history.cpu_util };
         let ram_s = if s.ram_pct.len() >= 2 { &s.ram_pct } else { &hw.history.ram_pct };
-        paint_multi_graph(
+        paint_multi_graph_ex(
             ui,
             125.0,
             &[
@@ -523,6 +590,7 @@ pub fn render_diagnostics_tab(
                 (cpu_s, ACCENT_AMBER, 100.0),
                 (ram_s, ACCENT_GREEN, 100.0),
             ],
+            mon.graph_smoothing,
         );
     });
 

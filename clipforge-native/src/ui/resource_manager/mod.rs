@@ -83,6 +83,15 @@ pub fn paint_multi_graph(
     height: f32,
     series: &[(&[Option<f32>], Color32, f32)], // (values, color, max_scale)
 ) {
+    paint_multi_graph_ex(ui, height, series, false);
+}
+
+pub fn paint_multi_graph_ex(
+    ui: &mut egui::Ui,
+    height: f32,
+    series: &[(&[Option<f32>], Color32, f32)],
+    smooth: bool,
+) {
     let w = ui.available_width().max(180.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
     let p = ui.painter_at(rect);
@@ -115,7 +124,26 @@ pub fn paint_multi_graph(
         let n = vals.len();
         let mut seg: Vec<Pos2> = Vec::new();
         for (i, opt_v) in vals.iter().enumerate() {
-            if let Some(v) = opt_v {
+            if let Some(raw_v) = opt_v {
+                let v = if smooth && n >= 3 {
+                    let mut acc = *raw_v;
+                    let mut cnt = 1.0_f32;
+                    if i > 0 {
+                        if let Some(prev) = vals[i - 1] {
+                            acc += prev;
+                            cnt += 1.0;
+                        }
+                    }
+                    if i + 1 < n {
+                        if let Some(next) = vals[i + 1] {
+                            acc += next;
+                            cnt += 1.0;
+                        }
+                    }
+                    acc / cnt
+                } else {
+                    *raw_v
+                };
                 let x = inner.left() + (i as f32 / (n - 1).max(1) as f32) * inner.width();
                 let y = inner.bottom() - (v.clamp(0.0, denom) / denom) * inner.height();
                 seg.push(Pos2::new(x, y));
@@ -163,13 +191,13 @@ pub fn progress_bar_slim(ui: &mut egui::Ui, frac: f32, col: Color32) {
 }
 
 const TAB_LABELS: [&str; 7] = [
-    "Overview",
-    "Hardware",
-    "AI Models",
-    "Processes",
-    "Compatibility",
-    "Performance",
-    "History & Diagnostics",
+    "01 · Overview",
+    "02 · Hardware",
+    "03 · AI Models",
+    "04 · Processes",
+    "05 · Compatibility",
+    "06 · Performance",
+    "07 · History & Diagnostics",
 ];
 
 /// Renders the full 7-tab Resource Manager shell (Header + Settings Drawer + Nav + Active Tab + Footer).
@@ -267,6 +295,11 @@ pub fn render_resource_manager_contents(app: &mut ClipForgeApp, ui: &mut egui::U
                     .fill(if active { ACCENT_BLUE } else { BG_ELEVATED });
                 if ui.add(b).on_hover_text(tip).clicked() {
                     app.rm_display_mode = mode.into();
+                    if mon.remember_layout {
+                        pending.push(ApiCommand::UpdateMonitoringSettings(json!({
+                            "default_display_mode": mode
+                        })));
+                    }
                 }
             }
         });
@@ -290,10 +323,13 @@ pub fn render_resource_manager_contents(app: &mut ClipForgeApp, ui: &mut egui::U
             for (idx, lbl) in TAB_LABELS.iter().enumerate() {
                 let active = app.hardware_tab == idx;
                 let short = match idx {
-                    4 => "Compat",
-                    5 => "Perf",
-                    6 => "History",
-                    _ => *lbl,
+                    0 => "01 Overview",
+                    1 => "02 Hardware",
+                    2 => "03 Models",
+                    3 => "04 Procs",
+                    4 => "05 Compat",
+                    5 => "06 Perf",
+                    _ => "07 History",
                 };
                 let b = egui::Button::new(
                     RichText::new(short)
@@ -303,6 +339,9 @@ pub fn render_resource_manager_contents(app: &mut ClipForgeApp, ui: &mut egui::U
                 .fill(if active { ACCENT_BLUE } else { BG_CARD });
                 if ui.add(b).clicked() {
                     app.hardware_tab = idx;
+                    if mon.remember_layout {
+                        pending.push(ApiCommand::UpdateMonitoringSettings(json!({ "last_opened_tab": idx })));
+                    }
                     pending.push(ApiCommand::RefreshResources {
                         range: app.rm_graph_range.clone(),
                     });
@@ -323,7 +362,7 @@ pub fn render_resource_manager_contents(app: &mut ClipForgeApp, ui: &mut egui::U
             });
     } else {
         let total_w = ui.available_width().max(560.0);
-        let rail_w = 166.0_f32;
+        let rail_w = 186.0_f32;
         let gap = 10.0_f32;
         let content_w = (total_w - rail_w - gap).max(360.0);
 
@@ -376,6 +415,9 @@ pub fn render_resource_manager_contents(app: &mut ClipForgeApp, ui: &mut egui::U
                                         .corner_radius(CornerRadius::same(6));
                                         if ui.add(btn).clicked() {
                                             app.hardware_tab = idx;
+                                            if mon.remember_layout {
+                                                pending.push(ApiCommand::UpdateMonitoringSettings(json!({ "last_opened_tab": idx })));
+                                            }
                                             pending.push(ApiCommand::RefreshResources {
                                                 range: app.rm_graph_range.clone(),
                                             });
@@ -459,7 +501,7 @@ fn render_active_tab(
 ) {
     match app.hardware_tab {
         0 => overview::render_overview_tab(app, ui, hw, compact, pending),
-        1 => hardware_tab::render_hardware_tab(app, ui, hw, compact),
+        1 => hardware_tab::render_hardware_tab(app, ui, hw, compact, pending),
         2 => models_procs::render_models_tab(app, ui, hw, compact, pending),
         3 => models_procs::render_processes_tab(app, ui, hw, compact, pending),
         4 => compat_perf_diag::render_compatibility_tab(app, ui, hw, compact, pending),
@@ -552,6 +594,56 @@ fn render_monitoring_settings_panel(
 
         ui.add_space(3.0);
         ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("RAM Warn:").size(10.0).color(TEXT_MUTED));
+            for v in [80.0_f64, 88.0, 92.0, 95.0] {
+                let b = egui::Button::new(RichText::new(format!("{v:.0}%")).size(9.8))
+                    .fill(if (m.warn_ram_pct - v).abs() < 0.5 { ACCENT_BLUE } else { BG_ELEVATED });
+                if ui.add(b).clicked() {
+                    pending.push(ApiCommand::UpdateMonitoringSettings(json!({ "warn_ram_pct": v })));
+                }
+            }
+            ui.separator();
+            ui.label(RichText::new("Temp Warn:").size(10.0).color(TEXT_MUTED));
+            for v in [75.0_f64, 83.0, 88.0, 92.0] {
+                let b = egui::Button::new(RichText::new(format!("{v:.0}°C")).size(9.8))
+                    .fill(if (m.warn_temp_c - v).abs() < 0.5 { ACCENT_BLUE } else { BG_ELEVATED });
+                if ui.add(b).clicked() {
+                    pending.push(ApiCommand::UpdateMonitoringSettings(json!({ "warn_temp_c": v })));
+                }
+            }
+            ui.separator();
+            ui.label(RichText::new("Retention:").size(10.0).color(TEXT_MUTED));
+            for (hrs, lbl) in [(24u32, "24h"), (168, "7d"), (720, "30d")] {
+                let b = egui::Button::new(RichText::new(lbl).size(9.8))
+                    .fill(if m.history_retention_hours == hrs { ACCENT_BLUE } else { BG_ELEVATED });
+                if ui.add(b).clicked() {
+                    pending.push(ApiCommand::UpdateMonitoringSettings(json!({ "history_retention_hours": hrs })));
+                }
+            }
+        });
+
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Sensors:").size(10.0).color(TEXT_MUTED));
+            for (key, lbl, val) in [
+                ("sensor_gpu", "GPU", m.sensor_gpu),
+                ("sensor_cpu", "CPU", m.sensor_cpu),
+                ("sensor_ram", "RAM", m.sensor_ram),
+                ("sensor_storage", "Storage", m.sensor_storage),
+                ("sensor_network", "Network", m.sensor_network),
+                ("sensor_temp", "Temp", m.sensor_temp),
+                ("sensor_power", "Power", m.sensor_power),
+                ("sensor_fan", "Fan", m.sensor_fan),
+            ] {
+                let mut cur = val;
+                if ui.checkbox(&mut cur, lbl).changed() {
+                    pending.push(ApiCommand::UpdateMonitoringSettings(json!({ key: cur })));
+                }
+            }
+        });
+
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
             let mut red_closed = m.reduce_when_closed;
             if ui.checkbox(&mut red_closed, "Reduce polling when closed").changed() {
                 pending.push(ApiCommand::UpdateMonitoringSettings(json!({ "reduce_when_closed": red_closed })));
@@ -560,13 +652,34 @@ fn render_monitoring_settings_panel(
             if ui.checkbox(&mut hist, "Record history").changed() {
                 pending.push(ApiCommand::UpdateMonitoringSettings(json!({ "history_enabled": hist })));
             }
+            let mut smooth = m.graph_smoothing;
+            if ui.checkbox(&mut smooth, "Graph smoothing").changed() {
+                pending.push(ApiCommand::UpdateMonitoringSettings(json!({ "graph_smoothing": smooth })));
+            }
             let mut warn_icon = m.show_toolbar_warnings;
             if ui.checkbox(&mut warn_icon, "Toolbar warning dot").changed() {
                 pending.push(ApiCommand::UpdateMonitoringSettings(json!({ "show_toolbar_warnings": warn_icon })));
             }
+            let mut desk_notif = m.desktop_notifications;
+            if ui.checkbox(&mut desk_notif, "Desktop alerts").changed() {
+                pending.push(ApiCommand::UpdateMonitoringSettings(json!({ "desktop_notifications": desk_notif })));
+            }
+            let mut rem_lay = m.remember_layout;
+            if ui.checkbox(&mut rem_lay, "Remember layout").changed() {
+                pending.push(ApiCommand::UpdateMonitoringSettings(json!({ "remember_layout": rem_lay })));
+            }
             let mut red_mot = m.reduced_motion;
             if ui.checkbox(&mut red_mot, "Reduced motion").changed() {
                 pending.push(ApiCommand::UpdateMonitoringSettings(json!({ "reduced_motion": red_mot })));
+            }
+            ui.separator();
+            ui.label(RichText::new("Density:").size(10.0).color(TEXT_MUTED));
+            for (d, lbl) in [("compact", "Compact"), ("comfortable", "Comfortable")] {
+                let b = egui::Button::new(RichText::new(lbl).size(9.8))
+                    .fill(if m.density == d { ACCENT_BLUE } else { BG_ELEVATED });
+                if ui.add(b).clicked() {
+                    pending.push(ApiCommand::UpdateMonitoringSettings(json!({ "density": d })));
+                }
             }
         });
     });

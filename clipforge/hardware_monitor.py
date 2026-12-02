@@ -41,6 +41,7 @@ _MAX_HISTORY_POINTS = 60
 _MAX_1S_POINTS = 300       # 5 minutes @ 1s
 _MAX_10S_POINTS = 360      # 1 hour @ 10s
 _MAX_5M_POINTS = 288       # 24 hours @ 5m
+_MAX_1H_POINTS = 720       # 30 days @ 1h
 _MAX_BENCHMARK_RUNS = 20
 _MAX_JOB_BENCHMARKS = 40
 
@@ -1783,7 +1784,36 @@ class _CpuRamReader:
 
     @staticmethod
     def _detect_physical_cores() -> int | None:
-        if IS_LINUX:
+        if IS_WINDOWS:
+            try:
+                k32 = ctypes.windll.kernel32
+                k32.GetLogicalProcessorInformationEx.argtypes = [
+                    ctypes.c_uint32,
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_uint32),
+                ]
+                k32.GetLogicalProcessorInformationEx.restype = ctypes.c_int
+                buf_len = ctypes.c_uint32(0)
+                k32.GetLogicalProcessorInformationEx(0, None, ctypes.byref(buf_len))
+                if buf_len.value > 0:
+                    buf = (ctypes.c_ubyte * buf_len.value)()
+                    if k32.GetLogicalProcessorInformationEx(0, buf, ctypes.byref(buf_len)):
+                        raw = bytes(buf[: buf_len.value])
+                        off = 0
+                        cores = 0
+                        while off + 8 <= len(raw):
+                            rel = int.from_bytes(raw[off : off + 4], "little")
+                            sz = int.from_bytes(raw[off + 4 : off + 8], "little")
+                            if sz < 8:
+                                break
+                            if rel == 0:
+                                cores += 1
+                            off += sz
+                        if cores > 0:
+                            return cores
+            except Exception:
+                pass
+        elif IS_LINUX:
             try:
                 pairs: set[tuple[str, str]] = set()
                 phys_id = ""
@@ -2248,8 +2278,12 @@ class _CpuRamReader:
                     if d_tx < 0 and (-d_tx) > (1 << 30):
                         d_tx = (tx_total - prev[2]) & 0xFFFFFFFF
                 if d_rx >= 0 and d_tx >= 0:
+                    self._session_net_rx_bytes = getattr(self, "_session_net_rx_bytes", 0) + d_rx
+                    self._session_net_tx_bytes = getattr(self, "_session_net_tx_bytes", 0) + d_tx
                     res["download_mbps"] = round(d_rx / (1024.0 * 1024.0) / dt, 2)
                     res["upload_mbps"] = round(d_tx / (1024.0 * 1024.0) / dt, 2)
+        res["total_download_mb"] = round(getattr(self, "_session_net_rx_bytes", 0) / (1024.0 * 1024.0), 2)
+        res["total_upload_mb"] = round(getattr(self, "_session_net_tx_bytes", 0) / (1024.0 * 1024.0), 2)
         return res
 
 
@@ -2346,6 +2380,8 @@ class HardwareSettings:
     auto_free_idle_sec: int = 0       # 0 = disabled
     # Extended Resource Manager performance & scheduling controls
     preferred_gpu_index: int | None = None
+    preferred_render_gpu_index: int | None = None
+    excluded_gpu_indices: list[int] = field(default_factory=list)
     reserved_ram_gb: float = 8.0
     max_concurrent_jobs: int = 1
     pause_queue_on_high_vram: bool = False
@@ -2353,6 +2389,7 @@ class HardwareSettings:
     max_cache_gb: float = 20.0
     min_free_disk_gb: float = 15.0
     pinned_models: list[str] = field(default_factory=list)
+    custom_profiles: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2363,6 +2400,8 @@ class HardwareSettings:
             "auto_free_vram_pct": round(max(0.0, min(99.0, float(self.auto_free_vram_pct))), 1),
             "auto_free_idle_sec": max(0, min(3600, int(self.auto_free_idle_sec))),
             "preferred_gpu_index": self.preferred_gpu_index,
+            "preferred_render_gpu_index": self.preferred_render_gpu_index,
+            "excluded_gpu_indices": [int(i) for i in self.excluded_gpu_indices if isinstance(i, int) and i >= 0],
             "reserved_ram_gb": round(max(1.0, min(64.0, float(self.reserved_ram_gb))), 1),
             "max_concurrent_jobs": max(1, min(4, int(self.max_concurrent_jobs))),
             "pause_queue_on_high_vram": bool(self.pause_queue_on_high_vram),
@@ -2370,6 +2409,7 @@ class HardwareSettings:
             "max_cache_gb": round(max(2.0, min(500.0, float(self.max_cache_gb))), 1),
             "min_free_disk_gb": round(max(2.0, min(200.0, float(self.min_free_disk_gb))), 1),
             "pinned_models": list(self.pinned_models),
+            "custom_profiles": list(self.custom_profiles),
         }
 
     @classmethod
@@ -2377,8 +2417,15 @@ class HardwareSettings:
         s = cls()
         if not isinstance(raw, dict):
             return s
+        if isinstance(raw.get("custom_profiles"), list):
+            cleaned: list[dict[str, Any]] = []
+            for cp in raw["custom_profiles"][:24]:
+                if isinstance(cp, dict) and cp.get("id") and cp.get("label"):
+                    cleaned.append(dict(cp))
+            s.custom_profiles = cleaned
+        custom_ids = {str(cp["id"]) for cp in s.custom_profiles}
         prof = str(raw.get("profile") or "auto")
-        if prof in PERFORMANCE_PROFILES:
+        if prof in PERFORMANCE_PROFILES or prof in custom_ids:
             s.profile = prof
         vm = str(raw.get("vram_mode") or "auto")
         if vm in ("auto", "highvram", "normalvram", "lowvram"):
@@ -2403,6 +2450,11 @@ class HardwareSettings:
         if "preferred_gpu_index" in raw:
             val = raw.get("preferred_gpu_index")
             s.preferred_gpu_index = int(val) if isinstance(val, int) and val >= 0 else None
+        if "preferred_render_gpu_index" in raw:
+            val = raw.get("preferred_render_gpu_index")
+            s.preferred_render_gpu_index = int(val) if isinstance(val, int) and val >= 0 else None
+        if isinstance(raw.get("excluded_gpu_indices"), list):
+            s.excluded_gpu_indices = sorted({int(x) for x in raw["excluded_gpu_indices"] if isinstance(x, int) and x >= 0})
         if raw.get("reserved_ram_gb") is not None:
             try:
                 s.reserved_ram_gb = max(1.0, min(64.0, float(raw["reserved_ram_gb"])))
@@ -2441,6 +2493,15 @@ class MonitoringSettings:
     reduce_when_idle: bool = True
     history_enabled: bool = True
     history_retention_hours: int = 24
+    # Individual sensor toggles
+    sensor_gpu: bool = True
+    sensor_cpu: bool = True
+    sensor_ram: bool = True
+    sensor_storage: bool = True
+    sensor_network: bool = True
+    sensor_temp: bool = True
+    sensor_power: bool = True
+    sensor_fan: bool = True
     # Alert thresholds
     warn_gpu_pct: float = 95.0
     warn_vram_pct: float = 88.0
@@ -2457,8 +2518,10 @@ class MonitoringSettings:
     ring_metric: str = "gpu"           # gpu | vram | cpu | ram | pressure
     density: str = "comfortable"       # comfortable | compact
     reduced_motion: bool = False
+    graph_smoothing: bool = False
     default_display_mode: str = "floating"  # floating | docked | expanded
     remember_layout: bool = True
+    last_opened_tab: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2469,6 +2532,14 @@ class MonitoringSettings:
             "reduce_when_idle": bool(self.reduce_when_idle),
             "history_enabled": bool(self.history_enabled),
             "history_retention_hours": max(1, min(720, int(self.history_retention_hours))),
+            "sensor_gpu": bool(self.sensor_gpu),
+            "sensor_cpu": bool(self.sensor_cpu),
+            "sensor_ram": bool(self.sensor_ram),
+            "sensor_storage": bool(self.sensor_storage),
+            "sensor_network": bool(self.sensor_network),
+            "sensor_temp": bool(self.sensor_temp),
+            "sensor_power": bool(self.sensor_power),
+            "sensor_fan": bool(self.sensor_fan),
             "warn_gpu_pct": round(max(50.0, min(100.0, float(self.warn_gpu_pct))), 1),
             "warn_vram_pct": round(max(50.0, min(99.0, float(self.warn_vram_pct))), 1),
             "warn_cpu_pct": round(max(50.0, min(100.0, float(self.warn_cpu_pct))), 1),
@@ -2483,10 +2554,12 @@ class MonitoringSettings:
             "ring_metric": self.ring_metric if self.ring_metric in ("gpu", "vram", "cpu", "ram", "pressure") else "gpu",
             "density": self.density if self.density in ("comfortable", "compact") else "comfortable",
             "reduced_motion": bool(self.reduced_motion),
+            "graph_smoothing": bool(self.graph_smoothing),
             "default_display_mode": self.default_display_mode
             if self.default_display_mode in ("floating", "docked", "expanded")
             else "floating",
             "remember_layout": bool(self.remember_layout),
+            "last_opened_tab": max(0, min(6, int(self.last_opened_tab))),
         }
 
     @classmethod
@@ -2500,16 +2573,29 @@ class MonitoringSettings:
             "reduce_when_closed",
             "reduce_when_idle",
             "history_enabled",
+            "sensor_gpu",
+            "sensor_cpu",
+            "sensor_ram",
+            "sensor_storage",
+            "sensor_network",
+            "sensor_temp",
+            "sensor_power",
+            "sensor_fan",
             "show_toolbar_warnings",
             "desktop_notifications",
             "reduced_motion",
+            "graph_smoothing",
             "remember_layout",
         ):
             if bkey in raw and raw[bkey] is not None:
                 setattr(m, bkey, bool(raw[bkey]))
         if raw.get("refresh_ms") in (250, 500, 1000, 2000, 5000, 10000):
             m.refresh_ms = int(raw["refresh_ms"])
-        for ikey, lo, hi in (("history_retention_hours", 1, 720), ("warn_cooldown_sec", 5, 3600)):
+        for ikey, lo, hi in (
+            ("history_retention_hours", 1, 720),
+            ("warn_cooldown_sec", 5, 3600),
+            ("last_opened_tab", 0, 6),
+        ):
             if raw.get(ikey) is not None:
                 try:
                     setattr(m, ikey, max(lo, min(hi, int(raw[ikey]))))
@@ -2590,10 +2676,12 @@ class HardwareMonitor:
         self._hist_1s: list[dict[str, Any]] = []
         self._hist_10s: list[dict[str, Any]] = []
         self._hist_5m: list[dict[str, Any]] = []
+        self._hist_1h: list[dict[str, Any]] = []
         self._per_gpu_history: dict[str, list[float | None]] = {}
         init_mono = time.monotonic()
         self._last_10s_rollup_ts: float = init_mono
         self._last_5m_rollup_ts: float = init_mono
+        self._last_1h_rollup_ts: float = init_mono
         self._last_hist_persist_ts: float = init_mono
         self._loaded_workspace: Path | None = None
 
@@ -2677,12 +2765,13 @@ class HardwareMonitor:
                         self._job_benchmarks = list(raw_b.get("job_runs") or [])[:_MAX_JOB_BENCHMARKS]
                 except Exception:
                     pass
-            if self.history_file.exists() and (force_history or (not self._hist_10s and not self._hist_5m)):
+            if self.history_file.exists() and (force_history or (not self._hist_10s and not self._hist_5m and not self._hist_1h)):
                 try:
                     raw_h = json.loads(self.history_file.read_text(encoding="utf-8"))
                     if isinstance(raw_h, dict):
                         self._hist_10s = list(raw_h.get("tier_10s") or [])[-_MAX_10S_POINTS:]
                         self._hist_5m = list(raw_h.get("tier_5m") or [])[-_MAX_5M_POINTS:]
+                        self._hist_1h = list(raw_h.get("tier_1h") or [])[-_MAX_1H_POINTS:]
                 except Exception:
                     pass
 
@@ -2713,9 +2802,14 @@ class HardwareMonitor:
     def _save_history_locked(self) -> None:
         try:
             self.history_file.parent.mkdir(parents=True, exist_ok=True)
+            cutoff = time.time() - max(1, int(self.monitoring.history_retention_hours)) * 3600.0
+            h10 = [p for p in self._hist_10s[-_MAX_10S_POINTS:] if float(p.get("ts") or 0) >= cutoff]
+            h5m = [p for p in self._hist_5m[-_MAX_5M_POINTS:] if float(p.get("ts") or 0) >= cutoff]
+            h1h = [p for p in self._hist_1h[-_MAX_1H_POINTS:] if float(p.get("ts") or 0) >= cutoff]
             payload = {
-                "tier_10s": self._hist_10s[-_MAX_10S_POINTS:],
-                "tier_5m": self._hist_5m[-_MAX_5M_POINTS:],
+                "tier_10s": h10,
+                "tier_5m": h5m,
+                "tier_1h": h1h,
             }
             tmp = self.history_file.with_name(f"{self.history_file.name}.tmp")
             tmp.write_text(json.dumps(payload), encoding="utf-8")
@@ -2842,21 +2936,69 @@ class HardwareMonitor:
     def sample_once(self, *, probe_temp: bool = False) -> None:
         with self._lock:
             pref_idx = self.settings.preferred_gpu_index
-        try:
-            gpu, all_gpus = self._gpu_monitor.sample(preferred_index=pref_idx)
-        except TypeError:
-            gpu, all_gpus = self._gpu_monitor.sample()
-        cpu_pct = self._cpu_ram.read_cpu_pct()
-        cpu_clk = self._cpu_ram.read_cpu_clock_mhz()
-        cpu_cores = self._cpu_ram.read_per_core_util()
-        cpu_pwr = self._cpu_ram.read_cpu_power_w()
-        ram_det = self._cpu_ram.read_ram_detailed()
-        drives = self._read_storage_drives()
-        disk_r, disk_w = self._cpu_ram.read_disk_io_mbps()
-        net_io = self._cpu_ram.read_network_io()
+            mon_cfg = MonitoringSettings.from_dict(self.monitoring.to_dict())
+
+        if mon_cfg.sensor_gpu:
+            try:
+                gpu, all_gpus = self._gpu_monitor.sample(preferred_index=pref_idx)
+            except TypeError:
+                gpu, all_gpus = self._gpu_monitor.sample()
+            if not mon_cfg.sensor_temp:
+                gpu["temp_c"] = None
+                gpu["hotspot_temp_c"] = None
+                gpu["mem_temp_c"] = None
+                for g_item in all_gpus:
+                    g_item["temp_c"] = None
+                    g_item["hotspot_temp_c"] = None
+                    g_item["mem_temp_c"] = None
+            if not mon_cfg.sensor_power:
+                gpu["power_w"] = None
+                for g_item in all_gpus:
+                    g_item["power_w"] = None
+            if not mon_cfg.sensor_fan:
+                gpu["fan_pct"] = None
+                gpu["fan_rpm"] = None
+                for g_item in all_gpus:
+                    g_item["fan_pct"] = None
+                    g_item["fan_rpm"] = None
+        else:
+            gpu = _empty_gpu_sample(name="GPU sensor disabled", provider="Disabled")
+            all_gpus = []
+
+        cpu_pct = self._cpu_ram.read_cpu_pct() if mon_cfg.sensor_cpu else None
+        cpu_clk = self._cpu_ram.read_cpu_clock_mhz() if mon_cfg.sensor_cpu else None
+        cpu_cores = self._cpu_ram.read_per_core_util() if mon_cfg.sensor_cpu else []
+        cpu_pwr = self._cpu_ram.read_cpu_power_w() if (mon_cfg.sensor_cpu and mon_cfg.sensor_power) else None
+        ram_det = (
+            self._cpu_ram.read_ram_detailed()
+            if mon_cfg.sensor_ram
+            else {
+                "used_gb": None,
+                "total_gb": None,
+                "available_gb": None,
+                "committed_gb": None,
+                "cached_gb": None,
+                "swap_used_gb": None,
+                "swap_total_gb": None,
+                "pct": None,
+                "pressure": "Disabled",
+                "speed_mhz": None,
+                "mem_type": "",
+                "provider": "Disabled",
+            }
+        )
+        drives = self._read_storage_drives() if mon_cfg.sensor_storage else []
+        disk_r, disk_w = self._cpu_ram.read_disk_io_mbps() if mon_cfg.sensor_storage else (None, None)
+        net_io = (
+            self._cpu_ram.read_network_io()
+            if mon_cfg.sensor_network
+            else {"adapter": "Disabled", "connection_type": "", "download_mbps": None, "upload_mbps": None, "total_download_mb": 0.0, "total_upload_mb": 0.0}
+        )
 
         cpu_temp: tuple[float | None, str] | None = None
-        if probe_temp:
+        if not mon_cfg.sensor_temp:
+            cpu_temp = (None, "Disabled")
+        elif probe_temp and mon_cfg.sensor_cpu:
             cpu_temp = probe_cpu_temperature()
 
         now_wall = time.time()
@@ -2965,7 +3107,14 @@ class HardwareMonitor:
                     if len(self._hist_5m) > _MAX_5M_POINTS:
                         del self._hist_5m[: len(self._hist_5m) - _MAX_5M_POINTS]
 
-                if (now_mono - self._last_hist_persist_ts) >= 60.0 and self._hist_10s:
+                if (now_mono - self._last_1h_rollup_ts) >= 3600.0:
+                    self._last_1h_rollup_ts = now_mono
+                    src_h = self._hist_5m[-12:] if self._hist_5m else (self._hist_10s[-60:] if self._hist_10s else self._hist_1s[-60:])
+                    self._hist_1h.append(self._aggregate_points(src_h, now_wall))
+                    if len(self._hist_1h) > _MAX_1H_POINTS:
+                        del self._hist_1h[: len(self._hist_1h) - _MAX_1H_POINTS]
+
+                if (now_mono - self._last_hist_persist_ts) >= 60.0 and (self._hist_10s or self._hist_5m or self._hist_1h):
                     self._last_hist_persist_ts = now_mono
                     self._save_history_locked()
 
@@ -2978,7 +3127,7 @@ class HardwareMonitor:
         return out
 
     def get_history_for_range(self, range_key: str = "60s") -> dict[str, Any]:
-        """Return columnar history arrays for requested window: 60s | 5m | 15m | 1h | 24h | session."""
+        """Return columnar history arrays for requested window: 60s | 5m | 15m | 1h | 24h | 7d | 30d | session."""
         with self._lock:
             rk = (range_key or "60s").lower()
             if rk == "60s":
@@ -2991,6 +3140,10 @@ class HardwareMonitor:
                 pts = self._hist_10s[-360:] if len(self._hist_10s) >= 2 else self._hist_1s[-300:]
             elif rk == "24h":
                 pts = self._hist_5m[-288:] if len(self._hist_5m) >= 2 else (self._hist_10s[-360:] if len(self._hist_10s) >= 2 else self._hist_1s[-300:])
+            elif rk == "7d":
+                pts = self._hist_1h[-168:] if len(self._hist_1h) >= 2 else (self._hist_5m[-288:] if len(self._hist_5m) >= 2 else (self._hist_10s[-360:] if len(self._hist_10s) >= 2 else self._hist_1s[-300:]))
+            elif rk == "30d":
+                pts = self._hist_1h[-720:] if len(self._hist_1h) >= 2 else (self._hist_5m[-288:] if len(self._hist_5m) >= 2 else (self._hist_10s[-360:] if len(self._hist_10s) >= 2 else self._hist_1s[-300:]))
             else:
                 # session
                 pts = self._hist_10s[-360:] if len(self._hist_10s) >= 12 else self._hist_1s[-300:]
@@ -3033,12 +3186,13 @@ class HardwareMonitor:
 
     def clear_history(self) -> int:
         with self._lock:
-            n = len(self._hist_1s) + len(self._hist_10s) + len(self._hist_5m)
+            n = len(self._hist_1s) + len(self._hist_10s) + len(self._hist_5m) + len(self._hist_1h)
             for k in self._history:
                 self._history[k].clear()
             self._hist_1s.clear()
             self._hist_10s.clear()
             self._hist_5m.clear()
+            self._hist_1h.clear()
             self._per_gpu_history.clear()
             self._save_history_locked()
             return n
@@ -3081,10 +3235,25 @@ class HardwareMonitor:
 
     def update_profile(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            if "profile" in patch and patch["profile"] in PERFORMANCE_PROFILES:
+            custom_by_id = {str(cp["id"]): cp for cp in self.settings.custom_profiles if isinstance(cp, dict) and cp.get("id")}
+            if "profile" in patch and (patch["profile"] in PERFORMANCE_PROFILES or patch["profile"] in custom_by_id):
                 pid = str(patch["profile"])
                 self.settings.profile = pid
-                if pid != "custom":
+                if pid in custom_by_id:
+                    preset = custom_by_id[pid]
+                    self.settings.vram_mode = str(preset.get("vram_mode") or "normalvram")
+                    if preset.get("reserve_vram_gb") is not None:
+                        self.settings.reserve_vram_gb = float(preset["reserve_vram_gb"])
+                    self.settings.auto_free_after_job = bool(preset.get("auto_free_after_job", False))
+                    self.settings.auto_free_vram_pct = float(preset.get("auto_free_vram_pct", 92.0))
+                    self.settings.auto_free_idle_sec = int(preset.get("auto_free_idle_sec", 0))
+                    if preset.get("reserved_ram_gb") is not None:
+                        self.settings.reserved_ram_gb = float(preset["reserved_ram_gb"])
+                    if preset.get("max_concurrent_jobs") is not None:
+                        self.settings.max_concurrent_jobs = int(preset["max_concurrent_jobs"])
+                    self.settings.enable_cpu_offload = bool(preset.get("enable_cpu_offload", False))
+                    self.settings.pause_queue_on_high_vram = bool(preset.get("pause_queue_on_high_vram", False))
+                elif pid != "custom":
                     preset = PERFORMANCE_PROFILES[pid]
                     self.settings.vram_mode = str(preset["vram_mode"])
                     if preset["reserve_vram_gb"] is not None:
@@ -3112,6 +3281,11 @@ class HardwareMonitor:
             if "preferred_gpu_index" in patch:
                 val = patch["preferred_gpu_index"]
                 self.settings.preferred_gpu_index = int(val) if isinstance(val, int) and val >= 0 else None
+            if "preferred_render_gpu_index" in patch:
+                val = patch["preferred_render_gpu_index"]
+                self.settings.preferred_render_gpu_index = int(val) if isinstance(val, int) and val >= 0 else None
+            if isinstance(patch.get("excluded_gpu_indices"), list):
+                self.settings.excluded_gpu_indices = sorted({int(x) for x in patch["excluded_gpu_indices"] if isinstance(x, int) and x >= 0})
             if patch.get("reserved_ram_gb") is not None:
                 self.settings.reserved_ram_gb = max(1.0, min(64.0, float(patch["reserved_ram_gb"])))
             if patch.get("max_concurrent_jobs") is not None:
@@ -3127,6 +3301,108 @@ class HardwareMonitor:
 
             self._save_settings_locked()
             return self.settings.to_dict()
+
+    def manage_custom_profile(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Create, duplicate, rename, delete, import, or restore default custom performance profiles."""
+        act = str(action or "").lower().strip()
+        data = payload or {}
+        with self._lock:
+            if act == "create":
+                label = str(data.get("label") or "").strip()[:48] or f"Custom {len(self.settings.custom_profiles) + 1}"
+                pid = f"custom_{uuid.uuid4().hex[:6]}"
+                cur = self.settings.to_dict()
+                entry = {
+                    "id": pid,
+                    "label": label,
+                    "description": str(data.get("description") or f"Saved from {cur['profile']} ({cur['vram_mode']}, {cur['reserve_vram_gb']} GB reserve)")[:160],
+                    "vram_mode": str(data.get("vram_mode") or cur["vram_mode"]),
+                    "reserve_vram_gb": float(data.get("reserve_vram_gb") if data.get("reserve_vram_gb") is not None else cur["reserve_vram_gb"]),
+                    "auto_free_after_job": bool(data.get("auto_free_after_job") if data.get("auto_free_after_job") is not None else cur["auto_free_after_job"]),
+                    "auto_free_vram_pct": float(data.get("auto_free_vram_pct") if data.get("auto_free_vram_pct") is not None else cur["auto_free_vram_pct"]),
+                    "auto_free_idle_sec": int(data.get("auto_free_idle_sec") if data.get("auto_free_idle_sec") is not None else cur["auto_free_idle_sec"]),
+                    "reserved_ram_gb": float(data.get("reserved_ram_gb") if data.get("reserved_ram_gb") is not None else cur["reserved_ram_gb"]),
+                    "max_concurrent_jobs": int(data.get("max_concurrent_jobs") if data.get("max_concurrent_jobs") is not None else cur["max_concurrent_jobs"]),
+                    "enable_cpu_offload": bool(data.get("enable_cpu_offload") if data.get("enable_cpu_offload") is not None else cur["enable_cpu_offload"]),
+                    "pause_queue_on_high_vram": bool(data.get("pause_queue_on_high_vram") if data.get("pause_queue_on_high_vram") is not None else cur["pause_queue_on_high_vram"]),
+                }
+                self.settings.custom_profiles.append(entry)
+                del self.settings.custom_profiles[24:]
+                self.settings.profile = pid
+                self._save_settings_locked()
+                return {"ok": True, "profile": entry, "custom_profiles": list(self.settings.custom_profiles)}
+
+            if act == "duplicate":
+                src_id = str(data.get("id") or data.get("profile_id") or "")
+                src = next((p for p in self.settings.custom_profiles if p.get("id") == src_id), None)
+                if not src:
+                    return {"ok": False, "message": "Source custom profile not found."}
+                dup = dict(src)
+                dup["id"] = f"custom_{uuid.uuid4().hex[:6]}"
+                dup["label"] = f"{src['label']} (Copy)"[:48]
+                self.settings.custom_profiles.append(dup)
+                del self.settings.custom_profiles[24:]
+                self._save_settings_locked()
+                return {"ok": True, "profile": dup, "custom_profiles": list(self.settings.custom_profiles)}
+
+            if act == "rename":
+                pid = str(data.get("id") or data.get("profile_id") or "")
+                new_lbl = str(data.get("label") or "").strip()[:48]
+                if not new_lbl:
+                    return {"ok": False, "message": "Profile name cannot be empty."}
+                for p in self.settings.custom_profiles:
+                    if p.get("id") == pid:
+                        p["label"] = new_lbl
+                        self._save_settings_locked()
+                        return {"ok": True, "profile": p, "custom_profiles": list(self.settings.custom_profiles)}
+                return {"ok": False, "message": "Custom profile not found."}
+
+            if act == "delete":
+                pid = str(data.get("id") or data.get("profile_id") or "")
+                before = len(self.settings.custom_profiles)
+                self.settings.custom_profiles = [p for p in self.settings.custom_profiles if p.get("id") != pid]
+                if len(self.settings.custom_profiles) == before:
+                    return {"ok": False, "message": "Custom profile not found."}
+                if self.settings.profile == pid:
+                    self.settings.profile = "auto"
+                self._save_settings_locked()
+                return {"ok": True, "custom_profiles": list(self.settings.custom_profiles)}
+
+            if act == "import":
+                raw_list = data.get("profiles")
+                if not isinstance(raw_list, list):
+                    return {"ok": False, "message": "Expected a list of profiles under 'profiles'."}
+                imported = 0
+                for item in raw_list[:12]:
+                    if not isinstance(item, dict) or not item.get("label"):
+                        continue
+                    pid = f"custom_{uuid.uuid4().hex[:6]}"
+                    self.settings.custom_profiles.append(
+                        {
+                            "id": pid,
+                            "label": str(item["label"]).strip()[:48],
+                            "description": str(item.get("description") or "Imported custom profile")[:160],
+                            "vram_mode": str(item.get("vram_mode") or "normalvram"),
+                            "reserve_vram_gb": max(0.5, min(16.0, float(item.get("reserve_vram_gb", 2.0)))),
+                            "auto_free_after_job": bool(item.get("auto_free_after_job", False)),
+                            "auto_free_vram_pct": max(0.0, min(99.0, float(item.get("auto_free_vram_pct", 92.0)))),
+                            "auto_free_idle_sec": max(0, min(3600, int(item.get("auto_free_idle_sec", 0)))),
+                            "reserved_ram_gb": max(1.0, min(64.0, float(item.get("reserved_ram_gb", 8.0)))),
+                            "max_concurrent_jobs": max(1, min(4, int(item.get("max_concurrent_jobs", 1)))),
+                            "enable_cpu_offload": bool(item.get("enable_cpu_offload", False)),
+                            "pause_queue_on_high_vram": bool(item.get("pause_queue_on_high_vram", False)),
+                        }
+                    )
+                    imported += 1
+                del self.settings.custom_profiles[24:]
+                self._save_settings_locked()
+                return {"ok": True, "imported": imported, "custom_profiles": list(self.settings.custom_profiles)}
+
+            if act == "restore_defaults":
+                self.settings = HardwareSettings()
+                self._save_settings_locked()
+                return {"ok": True, "settings": self.settings.to_dict(), "custom_profiles": []}
+
+            return {"ok": False, "message": f"Unsupported custom profile action: {act}"}
 
     def get_comfyui_launch_args(self, vram_mb: int) -> list[str]:
         """Compute ComfyUI launch VRAM args from active Performance Profile (100% identical to legacy under 'auto')."""

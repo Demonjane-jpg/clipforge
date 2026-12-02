@@ -3,7 +3,7 @@ use crate::app::ClipForgeApp;
 use crate::models::HardwareSnapshot;
 use crate::theme::*;
 use crate::ui::resource_manager::{
-    bar_color, fmt_mem_gb, fmt_temp_opt, paint_multi_graph, progress_bar_slim, series_has_data,
+    bar_color, fmt_mem_gb, fmt_temp_opt, paint_multi_graph_ex, progress_bar_slim, series_has_data,
     temp_color, truncate_str,
 };
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2};
@@ -170,6 +170,9 @@ pub fn render_overview_tab(
         let ram_s = if s.ram_pct.len() >= 2 { &s.ram_pct } else { &hw.history.ram_pct };
         let temp_s = if s.gpu_temp.len() >= 2 { &s.gpu_temp } else { &hw.history.gpu_temp };
         let pow_s = if s.gpu_power.len() >= 2 { &s.gpu_power } else { &hw.history.gpu_power };
+        let disk_s = &s.disk_read_mbps;
+        let net_s = &s.net_down_mbps;
+        let cputemp_s = &s.cpu_temp;
 
         // Toggleable legend chips with live current values
         ui.horizontal_wrapped(|ui| {
@@ -179,13 +182,19 @@ pub fn render_overview_tab(
             let ram_cur = r.ram_pct.map(|v| format!(" {v:.0}%")).unwrap_or_default();
             let tmp_cur = r.gpu_temp_c.map(|_| format!(" {}", fmt_temp_opt(r.gpu_temp_c, &mon.temp_unit))).unwrap_or_default();
             let pwr_cur = r.gpu_power_w.map(|v| format!(" {v:.0}W")).unwrap_or_default();
-            let line_meta: [(usize, String, Color32, bool); 6] = [
+            let dsk_cur = r.disk_read_mbps.map(|v| format!(" {v:.0}MB/s")).unwrap_or_default();
+            let net_cur = r.net_down_mbps.map(|v| format!(" {v:.1}MB/s")).unwrap_or_default();
+            let ctmp_cur = r.cpu_temp_c.map(|_| format!(" {}", fmt_temp_opt(r.cpu_temp_c, &mon.temp_unit))).unwrap_or_default();
+            let line_meta: [(usize, String, Color32, bool); 9] = [
                 (0, format!("GPU{gpu_cur}"), ACCENT_CYAN, series_has_data(gpu_s)),
                 (1, format!("VRAM{vram_cur}"), ACCENT_PURPLE, series_has_data(vram_s)),
                 (2, format!("CPU{cpu_cur}"), ACCENT_AMBER, series_has_data(cpu_s)),
                 (3, format!("RAM{ram_cur}"), ACCENT_GREEN, series_has_data(ram_s)),
-                (4, format!("Temp{tmp_cur}"), ACCENT_RED, series_has_data(temp_s)),
+                (4, format!("GPU Temp{tmp_cur}"), ACCENT_RED, series_has_data(temp_s)),
                 (5, format!("Power{pwr_cur}"), ACCENT_INDIGO, series_has_data(pow_s)),
+                (6, format!("Disk{dsk_cur}"), ACCENT_BLUE, series_has_data(disk_s)),
+                (7, format!("Net{net_cur}"), Color32::from_rgb(56, 189, 248), series_has_data(net_s)),
+                (8, format!("CPU Temp{ctmp_cur}"), Color32::from_rgb(251, 146, 60), series_has_data(cputemp_s)),
             ];
             for (idx, lbl, col, has) in line_meta {
                 let on = app.rm_visible_lines[idx];
@@ -210,7 +219,18 @@ pub fn render_overview_tab(
             let pmax = r.gpu_power_limit_w.unwrap_or(450.0) as f32;
             active_series.push((pow_s, ACCENT_INDIGO, pmax));
         }
-        paint_multi_graph(ui, if compact { 100.0 } else { 145.0 }, &active_series);
+        if app.rm_visible_lines[6] {
+            let dmax = disk_s.iter().filter_map(|v| *v).fold(100.0_f32, f32::max);
+            active_series.push((disk_s, ACCENT_BLUE, dmax));
+        }
+        if app.rm_visible_lines[7] {
+            let nmax = net_s.iter().filter_map(|v| *v).fold(25.0_f32, f32::max);
+            active_series.push((net_s, Color32::from_rgb(56, 189, 248), nmax));
+        }
+        if app.rm_visible_lines[8] {
+            active_series.push((cputemp_s, Color32::from_rgb(251, 146, 60), 100.0));
+        }
+        paint_multi_graph_ex(ui, if compact { 100.0 } else { 145.0 }, &active_series, mon.graph_smoothing);
     });
 
     ui.add_space(8.0);

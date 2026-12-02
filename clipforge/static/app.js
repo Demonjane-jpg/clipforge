@@ -5773,7 +5773,24 @@ function renderSettingsDrawer(hw) {
     chipGroup("Temperature unit", [["C", "°C"], ["F", "°F"]], m.temp_unit || "C", "temp_unit"),
     chipGroup("Memory display unit", [["GB", "GB"], ["GiB", "GiB"], ["MB", "MB"]], m.mem_unit || "GB", "mem_unit"),
     chipGroup("VRAM warning threshold", [[80, "80%"], [88, "88%"], [92, "92%"], [95, "95%"]], Math.round(Number(m.warn_vram_pct || 88)), "warn_vram_pct"),
+    chipGroup("RAM warning threshold", [[80, "80%"], [88, "88%"], [92, "92%"], [95, "95%"]], Math.round(Number(m.warn_ram_pct || 88)), "warn_ram_pct"),
+    chipGroup("Temp warning threshold", [[75, "75°C"], [83, "83°C"], [88, "88°C"], [92, "92°C"]], Math.round(Number(m.warn_temp_c || 83)), "warn_temp_c"),
+    chipGroup("History retention", [[24, "24h"], [168, "7d"], [720, "30d"]], Number(m.history_retention_hours || 24), "history_retention_hours"),
+    chipGroup("Graph smoothing", [[false, "Off"], [true, "On"]], Boolean(m.graph_smoothing), "graph_smoothing"),
   );
+
+  const sensRow = rmEl("div", "downloads-settings-row");
+  sensRow.append(rmEl("span", "downloads-item-sub", "Sensors"));
+  const sensChips = rmEl("div", "downloads-chip-row");
+  for (const [key, lbl] of [["sensor_gpu", "GPU"], ["sensor_cpu", "CPU"], ["sensor_ram", "RAM"], ["sensor_storage", "Storage"], ["sensor_network", "Network"], ["sensor_temp", "Temp"], ["sensor_power", "Power"], ["sensor_fan", "Fan"]]) {
+    const on = m[key] !== false;
+    const b = rmEl("button", `btn btn-ghost btn-xs ${on ? "active-chip" : ""}`, `${on ? "✓ " : ""}${lbl}`);
+    b.type = "button";
+    b.addEventListener("click", () => postHwAction("/api/resources/settings", { [key]: !on }));
+    sensChips.append(b);
+  }
+  sensRow.append(sensChips);
+  el.rmSettingsDrawer.append(sensRow);
 }
 
 function renderResourceManagerBody(hw) {
@@ -5964,7 +5981,9 @@ function renderResourceManagerBody(hw) {
 
     const net = det.network || {};
     const nc = rmEl("div", "rm-card");
-    nc.append(rmEl("div", "rm-card-title", `Network — ${net.adapter || "Adapter"}`), rmEl("div", "downloads-item-sub", `Down: ${hwNum(net.download_mbps) !== null ? `${net.download_mbps} MB/s` : "Unavailable"} · Up: ${hwNum(net.upload_mbps) !== null ? `${net.upload_mbps} MB/s` : "Unavailable"} · Model Traffic: ${net.clipforge_download_mbps || 0} MB/s`));
+    const totDown = hwNum(net.total_download_mb) !== null ? `${net.total_download_mb} MB` : "Unavailable";
+    const totUp = hwNum(net.total_upload_mb) !== null ? `${net.total_upload_mb} MB` : "Unavailable";
+    nc.append(rmEl("div", "rm-card-title", `Network — ${net.adapter || "Adapter"}`), rmEl("div", "downloads-item-sub", `Down: ${hwNum(net.download_mbps) !== null ? `${net.download_mbps} MB/s` : "Unavailable"} · Up: ${hwNum(net.upload_mbps) !== null ? `${net.upload_mbps} MB/s` : "Unavailable"} · Session: ↓${totDown} / ↑${totUp} · Model Traffic: ${net.clipforge_download_mbps || 0} MB/s`));
     el.rmTabContent.append(nc);
     return;
   }
@@ -6000,7 +6019,16 @@ function renderResourceManagerBody(hw) {
   if (tab === "processes") {
     const ps = hw.processes_state || {};
     const hdr = rmEl("div", "rm-card");
-    hdr.append(rmEl("div", "rm-card-title", `Processes — ${ps.active_jobs || 0} active · ${ps.queued_jobs || 0} queued · ${ps.active_downloads || 0} downloads`));
+    const hRow = rmEl("div", "downloads-settings-row");
+    hRow.append(rmEl("span", "rm-card-title", `Processes — ${ps.active_jobs || 0} active · ${ps.queued_jobs || 0} queued · ${ps.active_downloads || 0} downloads`));
+    const qBtn = rmEl("button", "btn btn-secondary btn-xs", ps.queue_paused ? "▶ Resume Queue" : "⏸ Pause Queue");
+    qBtn.type = "button";
+    qBtn.addEventListener("click", () => postHwAction("/api/resources/queue", { action: ps.queue_paused ? "resume" : "pause" }));
+    hRow.append(qBtn);
+    hdr.append(hRow);
+    if (ps.queue_paused && ps.queue_pause_reason) {
+      hdr.append(rmEl("div", "downloads-item-sub", `⚠ ${ps.queue_pause_reason}`));
+    }
     el.rmTabContent.append(hdr);
 
     for (const p of ps.items || []) {
@@ -6022,8 +6050,22 @@ function renderResourceManagerBody(hw) {
 
   if (tab === "compatibility") {
     const bc = rmEl("div", "rm-card");
-    bc.append(rmEl("div", "rm-card-title", "Acceleration Backends"));
-    for (const b of hw.backends || []) {
+    const bHead = rmEl("div", "downloads-settings-row");
+    bHead.append(rmEl("span", "rm-card-title", "Acceleration Backends"));
+    const bActs = rmEl("div", "downloads-chip-row");
+    const togAll = rmEl("button", `btn btn-ghost btn-xs ${hwUiState.showAllBackends ? "active-chip" : ""}`, hwUiState.showAllBackends ? "Showing All" : "Show All Platforms");
+    togAll.type = "button";
+    togAll.addEventListener("click", () => {
+      hwUiState.showAllBackends = !hwUiState.showAllBackends;
+      renderResourceManagerBody(hw);
+    });
+    const rechk = rmEl("button", "btn btn-ghost btn-xs", "🔄 Recheck");
+    rechk.type = "button";
+    rechk.addEventListener("click", () => postHwAction("/api/resources/recheck"));
+    bActs.append(togAll, rechk);
+    bHead.append(bActs);
+    bc.append(bHead);
+    for (const b of (hw.backends || []).filter((x) => hwUiState.showAllBackends || x.relevant !== false)) {
       bc.append(rmEl("div", "downloads-item-sub", `${b.name}: ${b.status}${b.detail ? ` (${b.detail})` : ""}`));
     }
     el.rmTabContent.append(bc);
@@ -6086,7 +6128,29 @@ function renderResourceManagerBody(hw) {
       b.addEventListener("click", () => postHwAction("/api/hardware/profile", { profile: pid }));
       prow.append(b);
     }
+    for (const cp of ps.custom_profiles || []) {
+      const b = rmEl("button", `btn btn-ghost btn-xs ${ps.profile === cp.id ? "active-chip" : ""}`, `★ ${cp.label}`);
+      b.type = "button";
+      b.addEventListener("click", () => postHwAction("/api/hardware/profile", { profile: cp.id }));
+      prow.append(b);
+    }
     pc.append(prow);
+    const cpRow = rmEl("div", "downloads-chip-row");
+    const cpInput = document.createElement("input");
+    cpInput.type = "text";
+    cpInput.placeholder = "New custom profile name…";
+    cpInput.className = "select-compact";
+    const saveCp = rmEl("button", "btn btn-secondary btn-xs", "💾 Save Current");
+    saveCp.type = "button";
+    saveCp.addEventListener("click", () => {
+      const lbl = cpInput.value.trim();
+      if (lbl) postHwAction("/api/resources/profiles/custom", { action: "create", label: lbl });
+    });
+    const rstBtn = rmEl("button", "btn btn-ghost btn-xs", "↺ Restore Defaults");
+    rstBtn.type = "button";
+    rstBtn.addEventListener("click", () => postHwAction("/api/resources/profiles/custom", { action: "restore_defaults" }));
+    cpRow.append(cpInput, saveCp, rstBtn);
+    pc.append(cpRow);
     const rrow = rmEl("div", "downloads-chip-row");
     rrow.append(rmEl("span", "downloads-item-sub", "Reserved VRAM:"));
     for (const g of [1, 1.5, 2, 3, 4]) {
@@ -6123,8 +6187,21 @@ function renderResourceManagerBody(hw) {
   // History & Diagnostics Tab
   const ser = hw.history_window?.series || hw.history || {};
   const hc = rmEl("div", "rm-card");
+  const hHead = rmEl("div", "downloads-settings-row");
+  hHead.append(rmEl("span", "rm-card-title", `Resource History (${hwUiState.graphRange})`));
+  const hRanges = rmEl("div", "downloads-chip-row");
+  for (const rk of ["60s", "5m", "15m", "1h", "24h", "7d", "30d", "session"]) {
+    const b = rmEl("button", `btn btn-ghost btn-xs ${hwUiState.graphRange === rk ? "active-chip" : ""}`, rk);
+    b.type = "button";
+    b.addEventListener("click", () => {
+      hwUiState.graphRange = rk;
+      pollHardwareLive();
+    });
+    hRanges.append(b);
+  }
+  hHead.append(hRanges);
   hc.append(
-    rmEl("div", "rm-card-title", `Resource History (${hwUiState.graphRange})`),
+    hHead,
     buildMultiSeriesSvg([[ser.gpu_util || [], "#22d3ee", 100], [ser.vram_pct || [], "#a855f7", 100], [ser.cpu_util || [], "#fbbf24", 100], [ser.ram_pct || [], "#34d399", 100]], 120),
   );
   el.rmTabContent.append(hc);

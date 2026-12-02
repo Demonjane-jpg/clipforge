@@ -318,10 +318,17 @@ pub struct ClipForgeApp {
     pub rm_display_mode: String,        // "floating" | "docked" | "expanded"
     pub rm_pinned: bool,
     pub rm_show_settings: bool,
-    pub rm_graph_range: String,         // "60s" | "5m" | "15m" | "1h" | "24h" | "session"
-    pub rm_visible_lines: [bool; 6],    // [gpu, vram, cpu, ram, temp, power]
+    pub rm_graph_range: String,         // "60s" | "5m" | "15m" | "1h" | "24h" | "7d" | "30d" | "session"
+    pub rm_visible_lines: [bool; 9],    // [gpu, vram, cpu, ram, gpu_temp, power, disk, net, cpu_temp]
     pub rm_model_filter: String,        // "all" | "loaded" | "installed"
+    pub rm_model_search: String,
+    pub rm_model_sort: String,          // "memory" | "name" | "status"
     pub rm_proc_filter: String,         // "all" | "generation" | "download" | "service"
+    pub rm_proc_search: String,
+    pub rm_proc_sort: String,           // "status" | "memory" | "elapsed" | "name"
+    pub rm_show_all_backends: bool,
+    pub rm_new_profile_name: String,
+    pub rm_layout_restored: bool,
     pub rm_confirm_stop: Option<(String, String)>, // (proc_id, display_name)
     pub rm_compat_model_id: String,
     pub rm_compat_res: String,
@@ -524,9 +531,16 @@ impl ClipForgeApp {
             rm_pinned: false,
             rm_show_settings: false,
             rm_graph_range: "60s".into(),
-            rm_visible_lines: [true, true, true, true, false, false],
+            rm_visible_lines: [true, true, true, true, false, false, false, false, false],
             rm_model_filter: "all".into(),
+            rm_model_search: String::new(),
+            rm_model_sort: "memory".into(),
             rm_proc_filter: "all".into(),
+            rm_proc_search: String::new(),
+            rm_proc_sort: "status".into(),
+            rm_show_all_backends: false,
+            rm_new_profile_name: String::new(),
+            rm_layout_restored: false,
             rm_confirm_stop: None,
             rm_compat_model_id: "wan22_i2v".into(),
             rm_compat_res: "1024x1024".into(),
@@ -988,6 +1002,15 @@ impl ClipForgeApp {
                     self.gen_status = st;
                 }
                 ApiEvent::HardwareUpdated(hw) => {
+                    if !self.rm_layout_restored && hw.monitoring.remember_layout {
+                        if hw.monitoring.last_opened_tab < 7 {
+                            self.hardware_tab = hw.monitoring.last_opened_tab;
+                        }
+                        if matches!(hw.monitoring.default_display_mode.as_str(), "floating" | "docked" | "expanded") {
+                            self.rm_display_mode = hw.monitoring.default_display_mode.clone();
+                        }
+                        self.rm_layout_restored = true;
+                    }
                     self.hardware = hw;
                 }
                 ApiEvent::CompatChecked(res) => {
@@ -1194,6 +1217,26 @@ impl ClipForgeApp {
                 }
                 if i.modifiers.ctrl && i.key_pressed(egui::Key::Y) {
                     self.api.send(ApiCommand::Redo);
+                }
+            }
+            if self.show_hardware_popover && i.modifiers.ctrl {
+                let keys = [
+                    egui::Key::Num1,
+                    egui::Key::Num2,
+                    egui::Key::Num3,
+                    egui::Key::Num4,
+                    egui::Key::Num5,
+                    egui::Key::Num6,
+                    egui::Key::Num7,
+                ];
+                for (idx, key) in keys.iter().enumerate() {
+                    if i.key_pressed(*key) {
+                        self.hardware_tab = idx;
+                        self.rm_show_settings = false;
+                        self.api.send(ApiCommand::UpdateMonitoringSettings(serde_json::json!({
+                            "last_opened_tab": idx
+                        })));
+                    }
                 }
             }
         });

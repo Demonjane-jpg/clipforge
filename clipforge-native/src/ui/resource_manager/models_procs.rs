@@ -53,8 +53,8 @@ pub fn render_models_tab(
     });
 
     ui.add_space(6.0);
-    // Filter Chips
-    ui.horizontal(|ui| {
+    // Filter, Search & Sort Bar
+    ui.horizontal_wrapped(|ui| {
         for (k, lbl) in [
             ("all", "All Models"),
             ("loaded", "Resident Only"),
@@ -67,10 +67,26 @@ pub fn render_models_tab(
                 app.rm_model_filter = k.into();
             }
         }
+        ui.separator();
+        ui.add(
+            egui::TextEdit::singleline(&mut app.rm_model_search)
+                .desired_width(130.0)
+                .hint_text("Search models…"),
+        );
+        ui.label(RichText::new("Sort:").size(9.8).color(TEXT_MUTED));
+        for (sk, slbl) in [("memory", "Memory ↓"), ("name", "Name"), ("status", "Status")] {
+            let act = app.rm_model_sort == sk;
+            let b = egui::Button::new(RichText::new(slbl).size(9.5))
+                .fill(if act { ACCENT_BLUE } else { BG_ELEVATED });
+            if ui.add(b).clicked() {
+                app.rm_model_sort = sk.into();
+            }
+        }
     });
     ui.add_space(6.0);
 
-    let filtered: Vec<_> = ms
+    let q = app.rm_model_search.trim().to_lowercase();
+    let mut filtered: Vec<_> = ms
         .items
         .iter()
         .filter(|m| match app.rm_model_filter.as_str() {
@@ -78,7 +94,23 @@ pub fn render_models_tab(
             "installed" => m.installed,
             _ => true,
         })
+        .filter(|m| {
+            q.is_empty()
+                || m.name.to_lowercase().contains(&q)
+                || m.category.to_lowercase().contains(&q)
+                || m.architecture.to_lowercase().contains(&q)
+        })
         .collect();
+
+    match app.rm_model_sort.as_str() {
+        "name" => filtered.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+        "status" => filtered.sort_by(|a, b| a.status.cmp(&b.status).then_with(|| a.name.cmp(&b.name))),
+        _ => filtered.sort_by(|a, b| {
+            let ma = a.vram_mb.or(a.ram_mb).unwrap_or(0.0);
+            let mb = b.vram_mb.or(b.ram_mb).unwrap_or(0.0);
+            mb.partial_cmp(&ma).unwrap_or(std::cmp::Ordering::Equal)
+        }),
+    }
 
     if filtered.is_empty() {
         card_frame_soft().show(ui, |ui| {
@@ -211,7 +243,22 @@ pub fn render_processes_tab(
             if ps.active_downloads > 0 {
                 badge(ui, &format!("{} downloading", ps.active_downloads), ACCENT_BLUE);
             }
+            if ps.queue_paused {
+                badge(ui, "⏸ Queue Paused", ACCENT_AMBER);
+            }
+            let q_btn_lbl = if ps.queue_paused { "▶ Resume Queue" } else { "⏸ Pause Queue" };
+            if ui.small_button(q_btn_lbl).clicked() {
+                pending.push(ApiCommand::ManageQueue(
+                    if ps.queue_paused { "resume".into() } else { "pause".into() },
+                ));
+            }
         });
+        if ps.queue_paused {
+            if let Some(reason) = &ps.queue_pause_reason {
+                ui.add_space(3.0);
+                ui.label(RichText::new(format!("⚠ {reason}")).size(9.8).color(ACCENT_AMBER));
+            }
+        }
         ui.add_space(5.0);
         ui.horizontal_wrapped(|ui| {
             for (k, lbl) in [
@@ -225,6 +272,21 @@ pub fn render_processes_tab(
                     .fill(if act { ACCENT_BLUE } else { BG_ELEVATED });
                 if ui.add(b).clicked() {
                     app.rm_proc_filter = k.into();
+                }
+            }
+            ui.separator();
+            ui.add(
+                egui::TextEdit::singleline(&mut app.rm_proc_search)
+                    .desired_width(120.0)
+                    .hint_text("Search tasks…"),
+            );
+            ui.label(RichText::new("Sort:").size(9.5).color(TEXT_MUTED));
+            for (sk, slbl) in [("status", "Status"), ("memory", "Memory ↓"), ("elapsed", "Elapsed"), ("name", "Name")] {
+                let act = app.rm_proc_sort == sk;
+                let b = egui::Button::new(RichText::new(slbl).size(9.2))
+                    .fill(if act { ACCENT_BLUE } else { BG_ELEVATED });
+                if ui.add(b).clicked() {
+                    app.rm_proc_sort = sk.into();
                 }
             }
         });
@@ -262,11 +324,32 @@ pub fn render_processes_tab(
     }
 
     ui.add_space(6.0);
-    let filtered: Vec<_> = ps
+    let pq = app.rm_proc_search.trim().to_lowercase();
+    let mut filtered: Vec<_> = ps
         .items
         .iter()
         .filter(|p| app.rm_proc_filter == "all" || p.group == app.rm_proc_filter)
+        .filter(|p| {
+            pq.is_empty()
+                || p.name.to_lowercase().contains(&pq)
+                || p.category.to_lowercase().contains(&pq)
+                || p.backend.to_lowercase().contains(&pq)
+                || p.status.to_lowercase().contains(&pq)
+        })
         .collect();
+
+    match app.rm_proc_sort.as_str() {
+        "memory" => filtered.sort_by(|a, b| {
+            let ma = a.vram_mb.unwrap_or(0.0) + a.ram_mb.unwrap_or(0.0);
+            let mb = b.vram_mb.unwrap_or(0.0) + b.ram_mb.unwrap_or(0.0);
+            mb.partial_cmp(&ma).unwrap_or(std::cmp::Ordering::Equal)
+        }),
+        "elapsed" => filtered.sort_by(|a, b| {
+            b.elapsed_sec.unwrap_or(0.0).partial_cmp(&a.elapsed_sec.unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal)
+        }),
+        "name" => filtered.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+        _ => {}
+    }
 
     if filtered.is_empty() {
         card_frame_soft().show(ui, |ui| {

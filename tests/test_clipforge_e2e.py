@@ -2253,6 +2253,128 @@ def test_huggingface_xet_redirect_sha256_extraction() -> None:
     assert _extract_hf_sha256(hop2_no_linked) is None
 
 
+def test_resource_manager_v2_gap_closures(tmp_path: Path, monkeypatch) -> None:
+    """Verify Resource Manager v2 upgrades: sensor toggles, 30d history, custom profiles CRUD,
+    queue pause/resume & VRAM guard, relevant-only backends, recheck, and session network totals."""
+    from clipforge.hardware_monitor import HardwareMonitor
+    from clipforge.resource_manager import ResourceManager
+    from clipforge.generator import GenerationJobManager
+
+    ws = tmp_path / "rm_v2_ws"
+    ws.mkdir(parents=True, exist_ok=True)
+
+    hm = HardwareMonitor(workspace_dir=ws)
+    hm.sample_once()
+    rm = ResourceManager(monitor=hm)
+    eng = ProjectEngine(workspace_dir=ws)
+    jm = GenerationJobManager()
+
+    monkeypatch.setattr(web_server, "engine", eng)
+    monkeypatch.setattr(web_server, "hardware_monitor", hm)
+    monkeypatch.setattr(web_server, "resource_manager", rm)
+    monkeypatch.setattr(web_server, "job_manager", jm)
+    import clipforge.generator as gen_mod
+    monkeypatch.setattr(gen_mod, "job_manager", jm)
+
+    client = TestClient(web_server.app)
+    token = re.search(r'<meta name="clipforge-token" content="([^"]+)"', client.get("/").text).group(1)
+    hdrs = {"X-ClipForge-Token": token}
+
+    # 1. Relevant-only backends + recheck endpoint
+    r_snap = client.get("/api/resources/snapshot?range=7d", headers=hdrs)
+    assert r_snap.status_code == 200
+    snap = r_snap.json()
+    assert len(snap["backends"]) >= 5
+    assert all("relevant" in b for b in snap["backends"])
+    assert snap["history_window"]["range"] == "7d"
+    assert "total_download_mb" in snap["detailed_hardware"]["network"]
+    assert "total_upload_mb" in snap["detailed_hardware"]["network"]
+
+    r_recheck = client.post("/api/resources/recheck", headers=hdrs)
+    assert r_recheck.status_code == 200 and r_recheck.json()["result"]["ok"] is True
+
+    # 2. Sensor enable/disable toggles + graph_smoothing + last_opened_tab
+    r_set = client.post(
+        "/api/resources/settings",
+        headers=hdrs,
+        json={"sensor_temp": False, "sensor_power": False, "graph_smoothing": True, "last_opened_tab": 3, "history_retention_hours": 720},
+    )
+    assert r_set.status_code == 200
+    mon_d = r_set.json()["monitoring"]
+    assert mon_d["sensor_temp"] is False
+    assert mon_d["sensor_power"] is False
+    assert mon_d["graph_smoothing"] is True
+    assert mon_d["last_opened_tab"] == 3
+    assert mon_d["history_retention_hours"] == 720
+
+    # Sample once with temp/power disabled -> those readings should be None
+    hm.sample_once()
+    snap2 = hm.get_snapshot(include_compatibility=False)
+    assert snap2["readings"]["gpu_temp_c"] is None
+    assert snap2["readings"]["gpu_power_w"] is None
+
+    # 3. Queue pause/resume + VRAM guard auto-pause/auto-resume
+    r_qp = client.post("/api/resources/queue", headers=hdrs, json={"action": "pause"})
+    assert r_qp.status_code == 200 and r_qp.json()["result"]["queue_paused"] is True
+    r_qr = client.post("/api/resources/queue", headers=hdrs, json={"action": "resume"})
+    assert r_qr.status_code == 200 and r_qr.json()["result"]["queue_paused"] is False
+
+    assert jm.check_vram_queue_guard(vram_pct=96.0, threshold=90.0, enabled=True)["queue_paused"] is True
+    assert jm.get_queue_state()["queue_paused"] is True
+    assert jm.check_vram_queue_guard(vram_pct=70.0, threshold=90.0, enabled=True)["queue_paused"] is False
+    assert jm.get_queue_state()["queue_paused"] is False
+
+    # 4. Custom profiles CRUD + Export + Import + Restore Defaults
+    r_cp = client.post(
+        "/api/resources/profiles/custom",
+        headers=hdrs,
+        json={"action": "create", "label": "Night Render"},
+    )
+    assert r_cp.status_code == 200 and r_cp.json()["result"]["ok"] is True
+    cp_id = r_cp.json()["result"]["profile"]["id"]
+
+    r_dup = client.post(
+        "/api/resources/profiles/custom",
+        headers=hdrs,
+        json={"action": "duplicate", "profile_id": cp_id},
+    )
+    assert r_dup.status_code == 200 and r_dup.json()["result"]["ok"] is True
+    dup_id = r_dup.json()["result"]["profile"]["id"]
+
+    r_ren = client.post(
+        "/api/resources/profiles/custom",
+        headers=hdrs,
+        json={"action": "rename", "profile_id": dup_id, "label": "Quiet Night"},
+    )
+    assert r_ren.status_code == 200 and r_ren.json()["result"]["ok"] is True
+
+    r_exp = client.get("/api/resources/profiles/export", headers=hdrs)
+    assert r_exp.status_code == 200
+    exp_profiles = r_exp.json()["custom_profiles"]
+    assert len(exp_profiles) == 2
+
+    r_del = client.post(
+        "/api/resources/profiles/custom",
+        headers=hdrs,
+        json={"action": "delete", "profile_id": dup_id},
+    )
+    assert r_del.status_code == 200 and len(r_del.json()["result"]["custom_profiles"]) == 1
+
+    r_rst = client.post(
+        "/api/resources/profiles/custom",
+        headers=hdrs,
+        json={"action": "restore_defaults"},
+    )
+    assert r_rst.status_code == 200 and r_rst.json()["result"]["custom_profiles"] == []
+
+    # 5. 30d history range & clear_history clears _hist_1h
+    hm._hist_1h.extend([{"ts": 1.0, "gpu_util": 50.0}, {"ts": 2.0, "gpu_util": 60.0}])
+    h30 = hm.get_history_for_range("30d")
+    assert h30["range"] == "30d" and h30["point_count"] == 2
+    hm.clear_history()
+    assert len(hm._hist_1h) == 0
+
+
 
 
 

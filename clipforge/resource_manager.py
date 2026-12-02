@@ -386,6 +386,36 @@ class ResourceManager:
         self.log_event("info", "memory", f"Cleaned temporary storage ({removed_files} items, {freed_mb:.1f} MB freed)")
         return {"removed_files": removed_files, "freed_mb": freed_mb}
 
+    def recheck_hardware(self) -> dict[str, Any]:
+        """Force a fresh hardware sample, ComfyUI/Ollama probe, and backend/dependency re-validation."""
+        self._hw.sample_once(probe_temp=True)
+        self._probe_comfyui(force=True)
+        self._probe_ollama_ps(force=True)
+        deps = self._probe_backends_and_dependencies(force=True)
+        self._folder_cache["ts"] = 0.0
+        self.log_event("info", "system", "Hardware, acceleration backends & dependencies rechecked")
+        return {
+            "ok": True,
+            "backends_checked": len(deps.get("backends") or []),
+            "dependencies_checked": len(deps.get("dependencies") or []),
+            "message": "Hardware, acceleration backends & dependencies refreshed.",
+        }
+
+    def manage_queue(self, action: str) -> dict[str, Any]:
+        """Pause or resume the ClipForge generation queue."""
+        from .generator import job_manager
+
+        act = str(action or "").lower().strip()
+        if act == "pause":
+            st = job_manager.pause_queue(reason="Paused by user")
+            self.log_event("info", "job", "Generation queue paused by user")
+            return {"ok": True, "message": "Generation queue paused.", **st}
+        if act == "resume":
+            st = job_manager.resume_queue()
+            self.log_event("info", "job", "Generation queue resumed")
+            return {"ok": True, "message": "Generation queue resumed.", **st}
+        return {"ok": False, "message": f"Unsupported queue action: {act}"}
+
     # ------------------------------------------------------------------
     # AI Models Residency & Memory Attribution (Tab 3)
     # ------------------------------------------------------------------
@@ -598,17 +628,26 @@ class ResourceManager:
         }
 
     def unload_inactive_models(self) -> dict[str, Any]:
-        """Safely unload cached/inactive models while strictly protecting active generation jobs."""
+        """Safely unload cached/inactive models while strictly protecting active and queued generation jobs."""
         from .generator import COMFYUI_URL, job_manager
 
-        active = [j for j in job_manager.list_jobs() if j.get("status") in ("running", "queued")]
+        jobs = job_manager.list_jobs()
+        running = [j for j in jobs if j.get("status") == "running"]
+        queued = [j for j in jobs if j.get("status") == "queued"]
+        active = running + queued
         if active:
-            self.log_event("warning", "model", f"Blocked model unload: {len(active)} active generation job(s) in progress")
+            kind_txt = (
+                f"{len(running)} running" + (f" and {len(queued)} queued" if queued else "")
+                if running
+                else f"{len(queued)} queued"
+            )
+            self.log_event("warning", "model", f"Blocked model unload: {kind_txt} generation job(s) protected")
             return {
                 "ok": False,
                 "protected_active": True,
+                "protected_queued": len(queued) > 0,
                 "active_job_count": len(active),
-                "message": f"Cannot unload models while {len(active)} generation job(s) are active. Cancel or wait for them to finish first.",
+                "message": f"Cannot unload models while {kind_txt} generation job(s) are protected. Cancel or wait for them to finish first.",
             }
 
         res = self._hw.free_memory_now(COMFYUI_URL, reason="unload_inactive")
@@ -814,11 +853,18 @@ class ResourceManager:
             }
         )
 
+        q_st = job_manager.check_vram_queue_guard(
+            hw_snap["readings"].get("vram_pct"),
+            float(self._hw.monitoring.warn_vram_pct),
+            bool(self._hw.settings.pause_queue_on_high_vram),
+        )
         return {
             "active_jobs": active_jobs,
             "queued_jobs": queued_jobs,
             "active_downloads": int(dl_sum.get("active_count") or 0),
             "total_count": len(processes),
+            "queue_paused": bool(q_st.get("queue_paused")),
+            "queue_pause_reason": q_st.get("reason"),
             "items": processes,
         }
 
@@ -1001,60 +1047,70 @@ class ResourceManager:
                 "name": "NVIDIA CUDA",
                 "status": "Available" if (vendor == "NVIDIA" and has_cuda) else ("Unsupported hardware" if vendor != "NVIDIA" else "Not installed"),
                 "detail": f"CUDA {torch_info['cuda_ver']}" if torch_info.get("cuda_ver") else (f"Driver {driver}" if vendor == "NVIDIA" and driver else ""),
+                "relevant": bool(vendor == "NVIDIA" or has_cuda),
             },
             {
                 "id": "pytorch_gpu",
                 "name": "PyTorch GPU Acceleration",
                 "status": "Available" if (torch_info.get("cuda") or torch_info.get("mps") or torch_info.get("xpu") or torch_info.get("hip_ver")) else ("Not installed" if not torch_info.get("torch") else "CPU Only"),
                 "detail": f"PyTorch {torch_info['torch']}" if torch_info.get("torch") else "ComfyUI venv not probed",
+                "relevant": True,
             },
             {
                 "id": "tensorrt",
                 "name": "NVIDIA TensorRT",
                 "status": "Available" if has_trt else ("Unsupported hardware" if vendor != "NVIDIA" else "Not installed"),
                 "detail": "Optional acceleration",
+                "relevant": bool(vendor == "NVIDIA" or has_trt),
             },
             {
                 "id": "rocm",
                 "name": "AMD ROCm / HIP",
                 "status": "Available" if has_rocm else ("Unsupported hardware" if vendor != "AMD" else "Not installed"),
                 "detail": f"HIP {torch_info['hip_ver']}" if torch_info.get("hip_ver") else "",
+                "relevant": bool(vendor == "AMD" or has_rocm),
             },
             {
                 "id": "directml",
                 "name": "DirectML",
                 "status": "Available" if has_dml else ("Unsupported platform" if not IS_WINDOWS else "Not installed"),
                 "detail": "Windows GPU fallback" if IS_WINDOWS else "Windows only",
+                "relevant": bool(IS_WINDOWS or has_dml),
             },
             {
                 "id": "mps",
                 "name": "Apple Metal / MPS",
                 "status": "Available" if has_mps else "Unsupported platform",
                 "detail": "macOS Apple Silicon" if IS_MACOS else "macOS only",
+                "relevant": bool(IS_MACOS or has_mps),
             },
             {
                 "id": "intel_xpu",
                 "name": "Intel oneAPI / OpenVINO",
                 "status": "Available" if (has_xpu or has_ov) else ("Unsupported hardware" if vendor != "Intel" else "Not installed"),
                 "detail": "XPU / OpenVINO",
+                "relevant": bool(vendor == "Intel" or has_xpu or has_ov),
             },
             {
                 "id": "vulkan",
                 "name": "Vulkan Compute",
                 "status": "Available" if has_vulkan else "Not detected",
                 "detail": "Cross-vendor compute",
+                "relevant": True,
             },
             {
                 "id": "onnx",
                 "name": "ONNX Runtime",
                 "status": "Available" if ort_providers else "Not installed",
                 "detail": ", ".join(ort_providers[:3]) if ort_providers else "",
+                "relevant": True,
             },
             {
                 "id": "cpu",
                 "name": "CPU Fallback",
                 "status": "Available",
                 "detail": f"{hw_snap['specs'].get('cpu_threads', 1)} logical threads",
+                "relevant": True,
             },
         ]
 
