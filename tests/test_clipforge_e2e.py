@@ -2218,6 +2218,42 @@ def test_clipforge_resource_manager_7tabs_safety_and_sanitized_diagnostics(tmp_p
     assert r_clr.status_code == 200
 
 
+def test_huggingface_xet_redirect_sha256_extraction() -> None:
+    """Ensure HuggingFace Xet CDN ETag hashes are never mistaken for SHA-256 and
+    authoritative X-Linked-Etag from the 302 redirect hop is extracted instead."""
+    import httpx
+    from clipforge.download_center import _extract_hf_sha256
+
+    real_sha = "e0c490c6e316fd91ff52034e4ca66b825717e33ff11624585c0ccfcb5d410c59"
+    xet_hash = "3a5556bea41496d61071d88bdfb7c3b6cfa0b179f20565741ba75d84236e6c3c"
+
+    hop1 = httpx.Response(
+        302,
+        headers={
+            "x-linked-etag": f'"{real_sha}"',
+            "x-xet-hash": xet_hash,
+            "location": f"https://us.aws.cdn.hf.co/xet-bridge-us/abc/{xet_hash}",
+        },
+        request=httpx.Request("GET", "https://huggingface.co/QuantStack/Wan2.2-T2V-A14B-GGUF/resolve/main/file.gguf"),
+    )
+    hop2 = httpx.Response(
+        200,
+        headers={"etag": f'"{xet_hash}"'},
+        request=httpx.Request("GET", f"https://us.aws.cdn.hf.co/xet-bridge-us/abc/{xet_hash}"),
+        history=[hop1],
+    )
+    assert _extract_hf_sha256(hop2) == real_sha
+
+    # Even if X-Linked-Etag is absent, a Xet CDN ETag must NEVER be returned as SHA-256
+    hop2_no_linked = httpx.Response(
+        200,
+        headers={"etag": f'"{xet_hash}"'},
+        request=httpx.Request("GET", f"https://us.aws.cdn.hf.co/xet-bridge-us/abc/{xet_hash}"),
+    )
+    assert _extract_hf_sha256(hop2_no_linked) is None
+
+
+
 
 
 

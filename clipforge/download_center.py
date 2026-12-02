@@ -76,14 +76,48 @@ def _drive_anchor_exists(path_str: str) -> bool:
         return False
 
 
-def _extract_hf_sha256(headers: httpx.Headers) -> str | None:
-    """Extract a 64-char SHA-256 hex digest from HuggingFace X-Linked-Etag or ETag headers."""
-    for key in ("x-linked-etag", "etag"):
-        raw = str(headers.get(key) or "").strip().strip('"').strip("'")
+def _extract_hf_sha256(source: httpx.Response | httpx.Headers) -> str | None:
+    """Extract an authoritative 64-char SHA-256 hex digest from HuggingFace responses.
+
+    HuggingFace Xet CDN (`xet-bridge` / `xethub.hf.co`) returns a 64-char Xet Merkle
+    hash in the final 200 response's `ETag` (which is NOT SHA-256), while the real LFS
+    SHA-256 is in `X-Linked-Etag` on the initial 302 redirect response (`resp.history`).
+    """
+    def _clean(val: str | None) -> str:
+        raw = str(val or "").strip().strip('"').strip("'")
         if raw.startswith("W/"):
             raw = raw[2:].strip().strip('"')
-        if _HEX64_RE.match(raw):
-            return raw.lower()
+        return raw
+
+    if isinstance(source, httpx.Response):
+        chain = list(source.history) + [source]
+        xet_hashes: set[str] = set()
+        for hop in chain:
+            xh = _clean(hop.headers.get("x-xet-hash"))
+            if _HEX64_RE.match(xh):
+                xet_hashes.add(xh.lower())
+            le = _clean(hop.headers.get("x-linked-etag"))
+            if _HEX64_RE.match(le):
+                return le.lower()
+        for hop in chain:
+            url_low = str(getattr(hop, "url", "")).lower()
+            if "xet-bridge" in url_low or "xethub" in url_low or hop.headers.get("x-xet-hash"):
+                continue
+            et = _clean(hop.headers.get("etag"))
+            if _HEX64_RE.match(et) and et.lower() not in xet_hashes:
+                return et.lower()
+        return None
+
+    # Fallback when raw Headers mapping is passed directly
+    xh = _clean(source.get("x-xet-hash"))
+    le = _clean(source.get("x-linked-etag"))
+    if _HEX64_RE.match(le):
+        return le.lower()
+    if xh:
+        return None
+    et = _clean(source.get("etag"))
+    if _HEX64_RE.match(et):
+        return et.lower()
     return None
 
 
@@ -1583,7 +1617,7 @@ class DownloadCenter:
                     if resp.status_code not in (200, 206):
                         raise RuntimeError(f"HTTP {resp.status_code} downloading {dest.name}")
 
-                    server_sha256 = server_sha256 or _extract_hf_sha256(resp.headers)
+                    server_sha256 = server_sha256 or _extract_hf_sha256(resp)
                     mode = "ab" if resp.status_code == 206 and resume_pos > 0 else "wb"
                     if mode == "wb":
                         resume_pos = 0
@@ -1759,7 +1793,7 @@ class DownloadCenter:
                     r = httpx.head(url, headers=base_headers, follow_redirects=True, timeout=15.0)
                     sz = int(r.headers.get("content-length") or 0)
                     exact_sizes.append(sz if sz > 0 else int(f["size_gb"] * (1024**3)))
-                    expected_hashes.append(_extract_hf_sha256(r.headers))
+                    expected_hashes.append(_extract_hf_sha256(r))
                 except Exception:
                     exact_sizes.append(int(f["size_gb"] * (1024**3)))
                     expected_hashes.append(None)
