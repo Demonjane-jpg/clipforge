@@ -2367,12 +2367,42 @@ def test_resource_manager_v2_gap_closures(tmp_path: Path, monkeypatch) -> None:
     )
     assert r_rst.status_code == 200 and r_rst.json()["result"]["custom_profiles"] == []
 
-    # 5. 30d history range & clear_history clears _hist_1h
-    hm._hist_1h.extend([{"ts": 1.0, "gpu_util": 50.0}, {"ts": 2.0, "gpu_util": 60.0}])
+    # 5. 30d history range, custom start_ts/end_ts, per-job history & clear_history
+    hm._hist_1h.extend([{"ts": 100.0, "gpu_util": 50.0}, {"ts": 200.0, "gpu_util": 60.0}])
     h30 = hm.get_history_for_range("30d")
     assert h30["range"] == "30d" and h30["point_count"] == 2
+    hcust = hm.get_history_for_range("custom", start_ts=150.0, end_ts=250.0)
+    assert hcust["range"] == "custom" and hcust["point_count"] == 1
     hm.clear_history()
     assert len(hm._hist_1h) == 0
+
+    # 6. Process step/it_per_sec/logs, restart failed job, reorder queued jobs, priority
+    j1 = jm.create("image", "z_image_turbo", "first")
+    j2 = jm.create("image", "z_image_turbo", "second")
+    jm.update(j1.id, status="running", message="Sampling step 4/8")
+    jm.update(j1.id, status="failed", error="Test error")
+    r_rst_j = client.post(f"/api/resources/processes/{j1.id}/action", headers=hdrs, json={"action": "restart", "confirmed": True})
+    assert r_rst_j.status_code == 200 and r_rst_j.json()["result"]["ok"] is True
+    r_prio = client.post(f"/api/resources/processes/{j2.id}/action", headers=hdrs, json={"action": "priority_high", "confirmed": True})
+    assert r_prio.status_code == 200 and r_prio.json()["result"]["ok"] is True
+    r_mv = client.post(f"/api/resources/processes/{j2.id}/action", headers=hdrs, json={"action": "move_up", "confirmed": True})
+    assert r_mv.status_code == 200
+
+    # 7. Compatibility context_length + standalone export + advanced perf/appearance settings
+    r_cexp = client.get("/api/resources/compatibility/export?format=json", headers=hdrs)
+    assert r_cexp.status_code == 200 and "backends" in r_cexp.json()
+    r_perf = client.post(
+        "/api/hardware/profile",
+        headers=hdrs,
+        json={"sequential_model_loading": True, "tiled_vae": True, "precision_override": "bf16", "cpu_worker_threads": 8},
+    )
+    assert r_perf.status_code == 200 and r_perf.json()["settings"]["precision_override"] == "bf16"
+    r_app = client.post(
+        "/api/resources/settings",
+        headers=hdrs,
+        json={"theme_mode": "light", "graph_palette": "colorblind", "notification_sounds": True, "hidden_overview_cards": [5]},
+    )
+    assert r_app.status_code == 200 and r_app.json()["monitoring"]["theme_mode"] == "light"
 
 
 

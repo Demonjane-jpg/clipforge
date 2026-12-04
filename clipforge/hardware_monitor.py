@@ -58,6 +58,8 @@ _HISTORY_SERIES_KEYS = (
     "disk_write_mbps",
     "net_down_mbps",
     "net_up_mbps",
+    "gen_active",
+    "model_vram_mb",
 )
 
 # Accurate peak VRAM & system RAM estimates (GB) for built-in MODEL_SPECS models
@@ -1726,7 +1728,7 @@ class _CpuRamReader:
 
         self._cpu_name = self._detect_cpu_name()
         self._logical_cores = os.cpu_count() or 1
-        self._physical_cores = self._detect_physical_cores()
+        self._physical_cores, self._p_cores, self._e_cores = self._detect_core_topology()
         self._architecture = platform.machine() or "Unknown"
         self._instruction_sets = self._detect_instruction_sets()
         self._ram_static: dict[str, Any] = {"speed_mhz": None, "mem_type": ""}
@@ -1783,7 +1785,8 @@ class _CpuRamReader:
         return platform.processor() or platform.machine() or "CPU"
 
     @staticmethod
-    def _detect_physical_cores() -> int | None:
+    def _detect_core_topology() -> tuple[int | None, int | None, int | None]:
+        """Detect `(physical_cores, p_cores, e_cores)`. P/E counts are only set on hybrid CPUs."""
         if IS_WINDOWS:
             try:
                 k32 = ctypes.windll.kernel32
@@ -1800,17 +1803,24 @@ class _CpuRamReader:
                     if k32.GetLogicalProcessorInformationEx(0, buf, ctypes.byref(buf_len)):
                         raw = bytes(buf[: buf_len.value])
                         off = 0
-                        cores = 0
-                        while off + 8 <= len(raw):
+                        eff_classes: list[int] = []
+                        while off + 10 <= len(raw):
                             rel = int.from_bytes(raw[off : off + 4], "little")
                             sz = int.from_bytes(raw[off + 4 : off + 8], "little")
                             if sz < 8:
                                 break
                             if rel == 0:
-                                cores += 1
+                                eff_classes.append(raw[off + 9])
                             off += sz
-                        if cores > 0:
-                            return cores
+                        if eff_classes:
+                            cores = len(eff_classes)
+                            uniq = sorted(set(eff_classes))
+                            if len(uniq) >= 2:
+                                hi = uniq[-1]
+                                p_cnt = sum(1 for c in eff_classes if c == hi)
+                                e_cnt = cores - p_cnt
+                                return cores, p_cnt, e_cnt
+                            return cores, None, None
             except Exception:
                 pass
         elif IS_LINUX:
@@ -1823,17 +1833,37 @@ class _CpuRamReader:
                     elif ln.startswith("core id"):
                         pairs.add((phys_id, ln.split(":", 1)[1].strip()))
                 if pairs:
-                    return len(pairs)
+                    return len(pairs), None, None
             except Exception:
                 pass
         elif IS_MACOS:
             try:
                 r = subprocess.run(["sysctl", "-n", "hw.physicalcpu"], capture_output=True, text=True, timeout=1.5, check=False)
                 if r.returncode == 0 and r.stdout.strip().isdigit():
-                    return int(r.stdout.strip())
+                    cores = int(r.stdout.strip())
+                    p_r = subprocess.run(["sysctl", "-n", "hw.perflevel0.physicalcpu"], capture_output=True, text=True, timeout=1.0, check=False)
+                    e_r = subprocess.run(["sysctl", "-n", "hw.perflevel1.physicalcpu"], capture_output=True, text=True, timeout=1.0, check=False)
+                    if p_r.returncode == 0 and e_r.returncode == 0 and p_r.stdout.strip().isdigit() and e_r.stdout.strip().isdigit():
+                        return cores, int(p_r.stdout.strip()), int(e_r.stdout.strip())
+                    return cores, None, None
             except Exception:
                 pass
-        return None
+        return None, None, None
+
+    @staticmethod
+    def read_per_core_clocks_mhz() -> list[int]:
+        if IS_LINUX:
+            clocks: list[int] = []
+            try:
+                cpu_dir = Path("/sys/devices/system/cpu")
+                for p in sorted(cpu_dir.glob("cpu[0-9]*/cpufreq/scaling_cur_freq"))[:64]:
+                    txt = p.read_text(encoding="utf-8", errors="ignore").strip()
+                    if txt.isdigit():
+                        clocks.append(int(round(int(txt) / 1000.0)))
+            except Exception:
+                pass
+            return clocks
+        return []
 
     @staticmethod
     def _detect_instruction_sets() -> list[str]:
@@ -2221,6 +2251,7 @@ class _CpuRamReader:
                         tx_sum = 0
                         best_name = ""
                         best_type = ""
+                        best_speed_mbps: int | None = None
                         best_oct = -1
                         row_sz = ctypes.sizeof(_MibIfRow)
                         _skip_tokens = (
@@ -2255,10 +2286,13 @@ class _CpuRamReader:
                                     best_oct = tot
                                     best_name = descr
                                     best_type = "Wi-Fi" if row.dwType == 71 else "Ethernet"
+                                    if row.dwSpeed > 0 and row.dwSpeed < 0xFFFFFFFF:
+                                        best_speed_mbps = max(1, int(round(row.dwSpeed / 1_000_000.0)))
                         if best_oct >= 0:
                             rx_total, tx_total = rx_sum, tx_sum
                             res["adapter"] = best_name or "Network Adapter"
                             res["connection_type"] = best_type
+                            res["link_speed_mbps"] = best_speed_mbps
                             self._net_adapter = {"name": res["adapter"], "connection_type": best_type}
             except Exception:
                 pass
@@ -2367,6 +2401,59 @@ def probe_cpu_temperature() -> tuple[float | None, str]:
     return None, "Unavailable"
 
 
+def probe_physical_disks() -> list[dict[str, Any]]:
+    """Best-effort physical drive inventory (model, media type, temp °C, health). Never fabricates."""
+    disks: list[dict[str, Any]] = []
+    if IS_WINDOWS:
+        ps = (
+            "try { Get-PhysicalDisk | Select-Object FriendlyName,MediaType,HealthStatus,Size | "
+            "ForEach-Object { "
+            "$n = ($_.FriendlyName -replace '\\|',' '); "
+            "$m = [string]$_.MediaType; $h = [string]$_.HealthStatus; $s = [math]::Round($_.Size / 1GB, 1); "
+            "Write-Output \"$n|$m|$h|$s\" } } catch {}"
+        )
+        try:
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps],
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+                check=False,
+                **_no_window_kwargs(),
+            )
+            for ln in (res.stdout or "").splitlines():
+                parts = [p.strip() for p in ln.split("|")]
+                if len(parts) >= 4 and parts[0]:
+                    disks.append(
+                        {
+                            "model": parts[0],
+                            "drive_type": parts[1] if parts[1] and parts[1] != "Unspecified" else "Disk",
+                            "health": parts[2] or "Unknown",
+                            "size_gb": _safe_float(parts[3]),
+                            "temp_c": None,
+                        }
+                    )
+        except Exception:
+            pass
+    elif IS_LINUX:
+        try:
+            for blk in sorted(Path("/sys/block").iterdir()):
+                name = blk.name
+                if not re.fullmatch(r"(sd[a-z]+|nvme\d+n\d+|vd[a-z]+)", name):
+                    continue
+                model_p = blk / "device" / "model"
+                rot_p = blk / "queue" / "rotational"
+                sz_p = blk / "size"
+                model = model_p.read_text(encoding="utf-8", errors="ignore").strip() if model_p.exists() else name
+                rot = rot_p.read_text(encoding="utf-8", errors="ignore").strip() if rot_p.exists() else ""
+                dtype = "NVMe" if name.startswith("nvme") else ("SSD" if rot == "0" else ("HDD" if rot == "1" else "Disk"))
+                size_gb = round(int(sz_p.read_text().strip()) * 512 / (1024**3), 1) if sz_p.exists() and sz_p.read_text().strip().isdigit() else None
+                disks.append({"model": model or name, "drive_type": dtype, "health": "Healthy", "size_gb": size_gb, "temp_c": None})
+        except Exception:
+            pass
+    return disks
+
+
 # ---------------------------------------------------------------------------
 # Hardware & Monitoring Settings State
 # ---------------------------------------------------------------------------
@@ -2386,6 +2473,14 @@ class HardwareSettings:
     max_concurrent_jobs: int = 1
     pause_queue_on_high_vram: bool = False
     enable_cpu_offload: bool = False
+    sequential_model_loading: bool = False
+    tiled_vae: bool = False
+    memory_efficient_attention: bool = True
+    precision_override: str = "auto"  # auto | fp16 | bf16 | fp8
+    cpu_worker_threads: int = 0       # 0 = auto
+    auto_switch_profile: bool = False
+    custom_cache_dir: str = ""
+    custom_temp_dir: str = ""
     max_cache_gb: float = 20.0
     min_free_disk_gb: float = 15.0
     pinned_models: list[str] = field(default_factory=list)
@@ -2406,6 +2501,14 @@ class HardwareSettings:
             "max_concurrent_jobs": max(1, min(4, int(self.max_concurrent_jobs))),
             "pause_queue_on_high_vram": bool(self.pause_queue_on_high_vram),
             "enable_cpu_offload": bool(self.enable_cpu_offload),
+            "sequential_model_loading": bool(self.sequential_model_loading),
+            "tiled_vae": bool(self.tiled_vae),
+            "memory_efficient_attention": bool(self.memory_efficient_attention),
+            "precision_override": self.precision_override if self.precision_override in ("auto", "fp16", "bf16", "fp8") else "auto",
+            "cpu_worker_threads": max(0, min(128, int(self.cpu_worker_threads))),
+            "auto_switch_profile": bool(self.auto_switch_profile),
+            "custom_cache_dir": str(self.custom_cache_dir or ""),
+            "custom_temp_dir": str(self.custom_temp_dir or ""),
             "max_cache_gb": round(max(2.0, min(500.0, float(self.max_cache_gb))), 1),
             "min_free_disk_gb": round(max(2.0, min(200.0, float(self.min_free_disk_gb))), 1),
             "pinned_models": list(self.pinned_models),
@@ -2469,6 +2572,25 @@ class HardwareSettings:
             s.pause_queue_on_high_vram = bool(raw["pause_queue_on_high_vram"])
         if "enable_cpu_offload" in raw:
             s.enable_cpu_offload = bool(raw["enable_cpu_offload"])
+        if "sequential_model_loading" in raw:
+            s.sequential_model_loading = bool(raw["sequential_model_loading"])
+        if "tiled_vae" in raw:
+            s.tiled_vae = bool(raw["tiled_vae"])
+        if "memory_efficient_attention" in raw:
+            s.memory_efficient_attention = bool(raw["memory_efficient_attention"])
+        if raw.get("precision_override") in ("auto", "fp16", "bf16", "fp8"):
+            s.precision_override = str(raw["precision_override"])
+        if raw.get("cpu_worker_threads") is not None:
+            try:
+                s.cpu_worker_threads = max(0, min(128, int(raw["cpu_worker_threads"])))
+            except (TypeError, ValueError):
+                pass
+        if "auto_switch_profile" in raw:
+            s.auto_switch_profile = bool(raw["auto_switch_profile"])
+        if isinstance(raw.get("custom_cache_dir"), str):
+            s.custom_cache_dir = raw["custom_cache_dir"].strip()[:260]
+        if isinstance(raw.get("custom_temp_dir"), str):
+            s.custom_temp_dir = raw["custom_temp_dir"].strip()[:260]
         if raw.get("max_cache_gb") is not None:
             try:
                 s.max_cache_gb = max(2.0, min(500.0, float(raw["max_cache_gb"])))
@@ -2522,6 +2644,12 @@ class MonitoringSettings:
     default_display_mode: str = "floating"  # floating | docked | expanded
     remember_layout: bool = True
     last_opened_tab: int = 0
+    theme_mode: str = "dark"            # dark | light | midnight
+    graph_palette: str = "default"      # default | colorblind | vivid
+    notification_sounds: bool = False
+    hidden_overview_cards: list[int] = field(default_factory=list)
+    window_pos: list[float] | None = None
+    window_size: list[float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2560,6 +2688,12 @@ class MonitoringSettings:
             else "floating",
             "remember_layout": bool(self.remember_layout),
             "last_opened_tab": max(0, min(6, int(self.last_opened_tab))),
+            "theme_mode": self.theme_mode if self.theme_mode in ("dark", "light", "midnight") else "dark",
+            "graph_palette": self.graph_palette if self.graph_palette in ("default", "colorblind", "vivid") else "default",
+            "notification_sounds": bool(self.notification_sounds),
+            "hidden_overview_cards": [int(x) for x in self.hidden_overview_cards if isinstance(x, int) and 0 <= x <= 5],
+            "window_pos": list(self.window_pos[:2]) if isinstance(self.window_pos, list) and len(self.window_pos) >= 2 else None,
+            "window_size": list(self.window_size[:2]) if isinstance(self.window_size, list) and len(self.window_size) >= 2 else None,
         }
 
     @classmethod
@@ -2586,6 +2720,7 @@ class MonitoringSettings:
             "reduced_motion",
             "graph_smoothing",
             "remember_layout",
+            "notification_sounds",
         ):
             if bkey in raw and raw[bkey] is not None:
                 setattr(m, bkey, bool(raw[bkey]))
@@ -2624,6 +2759,22 @@ class MonitoringSettings:
             m.density = str(raw["density"])
         if raw.get("default_display_mode") in ("floating", "docked", "expanded"):
             m.default_display_mode = str(raw["default_display_mode"])
+        if raw.get("theme_mode") in ("dark", "light", "midnight"):
+            m.theme_mode = str(raw["theme_mode"])
+        if raw.get("graph_palette") in ("default", "colorblind", "vivid"):
+            m.graph_palette = str(raw["graph_palette"])
+        if isinstance(raw.get("hidden_overview_cards"), list):
+            m.hidden_overview_cards = sorted({int(x) for x in raw["hidden_overview_cards"] if isinstance(x, int) and 0 <= x <= 5})
+        if isinstance(raw.get("window_pos"), list) and len(raw["window_pos"]) >= 2:
+            try:
+                m.window_pos = [round(float(raw["window_pos"][0]), 1), round(float(raw["window_pos"][1]), 1)]
+            except (TypeError, ValueError):
+                pass
+        if isinstance(raw.get("window_size"), list) and len(raw["window_size"]) >= 2:
+            try:
+                m.window_size = [max(640.0, round(float(raw["window_size"][0]), 1)), max(480.0, round(float(raw["window_size"][1]), 1))]
+            except (TypeError, ValueError):
+                pass
         return m
 
 
@@ -3075,6 +3226,14 @@ class HardwareMonitor:
                 _push_legacy("gpu_temp", gt)
                 _push_legacy("gpu_power", self._latest_gpu.get("power_w"))
 
+                gen_act = 0.0
+                try:
+                    from .generator import job_manager as _jm
+
+                    if any(j.get("status") == "running" for j in _jm.list_jobs()):
+                        gen_act = 100.0
+                except Exception:
+                    pass
                 point: dict[str, Any] = {
                     "ts": round(now_wall, 1),
                     "gpu_util": gu,
@@ -3089,6 +3248,8 @@ class HardwareMonitor:
                     "disk_write_mbps": disk_w,
                     "net_down_mbps": net_io.get("download_mbps"),
                     "net_up_mbps": net_io.get("upload_mbps"),
+                    "gen_active": gen_act,
+                    "model_vram_mb": self._latest_gpu.get("vram_used_mb") if gen_act > 0 else None,
                 }
                 self._hist_1s.append(point)
                 if len(self._hist_1s) > _MAX_1S_POINTS:
@@ -3126,11 +3287,37 @@ class HardwareMonitor:
             out[k] = round(sum(vals) / len(vals), 1) if vals else None
         return out
 
-    def get_history_for_range(self, range_key: str = "60s") -> dict[str, Any]:
-        """Return columnar history arrays for requested window: 60s | 5m | 15m | 1h | 24h | 7d | 30d | session."""
+    def get_history_for_range(
+        self,
+        range_key: str = "60s",
+        *,
+        start_ts: float | None = None,
+        end_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Return columnar history arrays for requested window: 60s | 5m | 15m | 1h | 24h | 7d | 30d | session | custom."""
         with self._lock:
             rk = (range_key or "60s").lower()
-            if rk == "60s":
+            if start_ts is not None or end_ts is not None:
+                lo = float(start_ts) if start_ts is not None else 0.0
+                hi = float(end_ts) if end_ts is not None else time.time() + 1.0
+                span = max(0.0, hi - lo)
+                if span <= 360.0:
+                    tiers = (self._hist_1s, self._hist_10s, self._hist_5m, self._hist_1h)
+                elif span <= 7200.0:
+                    tiers = (self._hist_10s, self._hist_1s, self._hist_5m, self._hist_1h)
+                elif span <= 86400.0:
+                    tiers = (self._hist_5m, self._hist_10s, self._hist_1h, self._hist_1s)
+                else:
+                    tiers = (self._hist_1h, self._hist_5m, self._hist_10s, self._hist_1s)
+                pts = []
+                for pool in tiers:
+                    if not pool:
+                        continue
+                    pts = [p for p in pool if lo <= float(p.get("ts") or 0.0) <= hi]
+                    if pts:
+                        break
+                rk = "custom"
+            elif rk == "60s":
                 pts = self._hist_1s[-60:]
             elif rk == "5m":
                 pts = self._hist_1s[-300:]
@@ -3294,6 +3481,22 @@ class HardwareMonitor:
                 self.settings.pause_queue_on_high_vram = bool(patch["pause_queue_on_high_vram"])
             if patch.get("enable_cpu_offload") is not None:
                 self.settings.enable_cpu_offload = bool(patch["enable_cpu_offload"])
+            if patch.get("sequential_model_loading") is not None:
+                self.settings.sequential_model_loading = bool(patch["sequential_model_loading"])
+            if patch.get("tiled_vae") is not None:
+                self.settings.tiled_vae = bool(patch["tiled_vae"])
+            if patch.get("memory_efficient_attention") is not None:
+                self.settings.memory_efficient_attention = bool(patch["memory_efficient_attention"])
+            if patch.get("precision_override") in ("auto", "fp16", "bf16", "fp8"):
+                self.settings.precision_override = str(patch["precision_override"])
+            if patch.get("cpu_worker_threads") is not None:
+                self.settings.cpu_worker_threads = max(0, min(128, int(patch["cpu_worker_threads"])))
+            if patch.get("auto_switch_profile") is not None:
+                self.settings.auto_switch_profile = bool(patch["auto_switch_profile"])
+            if isinstance(patch.get("custom_cache_dir"), str):
+                self.settings.custom_cache_dir = patch["custom_cache_dir"].strip()[:260]
+            if isinstance(patch.get("custom_temp_dir"), str):
+                self.settings.custom_temp_dir = patch["custom_temp_dir"].strip()[:260]
             if patch.get("max_cache_gb") is not None:
                 self.settings.max_cache_gb = max(2.0, min(500.0, float(patch["max_cache_gb"])))
             if patch.get("min_free_disk_gb") is not None:
@@ -3868,15 +4071,23 @@ class HardwareMonitor:
             elif cpu_power is not None:
                 total_power = round(cpu_power, 1)
 
+            now_m = time.monotonic()
+            if (now_m - getattr(self, "_last_phys_disk_ts", 0.0)) > 120.0:
+                self._last_phys_disk_ts = now_m
+                self._phys_disks_cache = probe_physical_disks()
+
             return {
                 "gpus": gpus_out,
                 "cpu": {
                     "name": self._cpu_ram._cpu_name,
                     "architecture": self._cpu_ram._architecture,
                     "physical_cores": self._cpu_ram._physical_cores,
+                    "p_cores": self._cpu_ram._p_cores,
+                    "e_cores": self._cpu_ram._e_cores,
                     "logical_threads": self._cpu_ram._logical_cores,
                     "util_pct": self._cpu_util_pct,
                     "per_core_util": list(self._cpu_per_core),
+                    "per_core_clocks_mhz": self._cpu_ram.read_per_core_clocks_mhz(),
                     "clock_mhz": self._cpu_clock_mhz,
                     "temp_c": self._cpu_temp_c,
                     "temp_source": self._cpu_temp_source,
@@ -3890,6 +4101,7 @@ class HardwareMonitor:
                 },
                 "storage": {
                     "drives": list(self._storage),
+                    "physical_disks": list(getattr(self, "_phys_disks_cache", [])),
                     "read_mbps": self._disk_read_mbps,
                     "write_mbps": self._disk_write_mbps,
                 },

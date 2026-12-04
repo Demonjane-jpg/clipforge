@@ -319,7 +319,11 @@ pub struct ClipForgeApp {
     pub rm_pinned: bool,
     pub rm_show_settings: bool,
     pub rm_graph_range: String,         // "60s" | "5m" | "15m" | "1h" | "24h" | "7d" | "30d" | "session"
-    pub rm_visible_lines: [bool; 9],    // [gpu, vram, cpu, ram, gpu_temp, power, disk, net, cpu_temp]
+    pub rm_visible_lines: [bool; 11],   // [gpu, vram, cpu, ram, gpu_temp, power, disk, net, cpu_temp, shared_vram, gen_active]
+    pub rm_minimized: bool,
+    pub rm_compat_ctx: u32,
+    pub rm_expanded_proc_logs: HashSet<String>,
+    pub rm_hist_job_id: String,
     pub rm_model_filter: String,        // "all" | "loaded" | "installed"
     pub rm_model_search: String,
     pub rm_model_sort: String,          // "memory" | "name" | "status"
@@ -531,7 +535,11 @@ impl ClipForgeApp {
             rm_pinned: false,
             rm_show_settings: false,
             rm_graph_range: "60s".into(),
-            rm_visible_lines: [true, true, true, true, false, false, false, false, false],
+            rm_visible_lines: [true, true, true, true, false, false, false, false, false, false, false],
+            rm_minimized: false,
+            rm_compat_ctx: 4096,
+            rm_expanded_proc_logs: HashSet::new(),
+            rm_hist_job_id: String::new(),
             rm_model_filter: "all".into(),
             rm_model_search: String::new(),
             rm_model_sort: "memory".into(),

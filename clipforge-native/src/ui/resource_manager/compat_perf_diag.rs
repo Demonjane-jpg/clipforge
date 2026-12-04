@@ -26,6 +26,9 @@ pub fn render_compatibility_tab(
             if ui.small_button("🔄 Recheck").clicked() {
                 pending.push(ApiCommand::RecheckHardware);
             }
+            if ui.small_button("📥 Export Compat").clicked() {
+                pending.push(ApiCommand::ExportCompatReport { format: "txt".into() });
+            }
         });
         ui.add_space(4.0);
         let visible_backends: Vec<_> = hw
@@ -75,6 +78,7 @@ pub fn render_compatibility_tab(
                         "resolution": app.rm_compat_res,
                         "batch_size": app.rm_compat_batch,
                         "num_frames": app.rm_compat_frames,
+                        "context_length": app.rm_compat_ctx,
                         "enable_offload": app.rm_compat_offload,
                     })));
                 }
@@ -121,6 +125,14 @@ pub fn render_compatibility_tab(
                     .fill(if app.rm_compat_frames == fr { ACCENT_BLUE } else { BG_ELEVATED });
                 if ui.add(btn).clicked() {
                     app.rm_compat_frames = fr;
+                }
+            }
+            ui.label(RichText::new("Context:").size(9.8).color(TEXT_MUTED));
+            for (ctx_v, ctx_lbl) in [(2048u32, "2k"), (4096, "4k"), (8192, "8k"), (16384, "16k"), (32768, "32k")] {
+                let btn = egui::Button::new(RichText::new(ctx_lbl).size(9.8))
+                    .fill(if app.rm_compat_ctx == ctx_v { ACCENT_BLUE } else { BG_ELEVATED });
+                if ui.add(btn).clicked() {
+                    app.rm_compat_ctx = ctx_v;
                 }
             }
             ui.checkbox(&mut app.rm_compat_offload, "CPU Offload");
@@ -426,6 +438,44 @@ pub fn render_performance_tab(
         if ui.checkbox(&mut pause_hi, "Pause new queued jobs under critical VRAM pressure").changed() {
             pending.push(ApiCommand::UpdateHardwareProfile(json!({ "pause_queue_on_high_vram": pause_hi })));
         }
+        let mut seq_load = s.sequential_model_loading;
+        if ui.checkbox(&mut seq_load, "Prefer sequential model loading (lower peak VRAM)").changed() {
+            pending.push(ApiCommand::UpdateHardwareProfile(json!({ "sequential_model_loading": seq_load })));
+        }
+        let mut tiled = s.tiled_vae;
+        if ui.checkbox(&mut tiled, "Prefer tiled VAE decoding for high-resolution outputs").changed() {
+            pending.push(ApiCommand::UpdateHardwareProfile(json!({ "tiled_vae": tiled })));
+        }
+        let mut mem_attn = s.memory_efficient_attention;
+        if ui.checkbox(&mut mem_attn, "Enable memory-efficient attention (SDPA/Flash)").changed() {
+            pending.push(ApiCommand::UpdateHardwareProfile(json!({ "memory_efficient_attention": mem_attn })));
+        }
+        let mut auto_sw = s.auto_switch_profile;
+        if ui.checkbox(&mut auto_sw, "Auto-switch performance profile based on workload").changed() {
+            pending.push(ApiCommand::UpdateHardwareProfile(json!({ "auto_switch_profile": auto_sw })));
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Precision:").size(10.0).color(TEXT_MUTED));
+            for (pr, lbl) in [("auto", "Auto"), ("fp16", "FP16"), ("bf16", "BF16"), ("fp8", "FP8")] {
+                let act = s.precision_override == pr;
+                let btn = egui::Button::new(RichText::new(lbl).size(9.8))
+                    .fill(if act { ACCENT_BLUE } else { BG_ELEVATED });
+                if ui.add(btn).clicked() {
+                    pending.push(ApiCommand::UpdateHardwareProfile(json!({ "precision_override": pr })));
+                }
+            }
+            ui.separator();
+            ui.label(RichText::new("CPU Threads:").size(10.0).color(TEXT_MUTED));
+            for (th, lbl) in [(0usize, "Auto"), (4, "4"), (8, "8"), (16, "16")] {
+                let act = s.cpu_worker_threads == th;
+                let btn = egui::Button::new(RichText::new(lbl).size(9.8))
+                    .fill(if act { ACCENT_BLUE } else { BG_ELEVATED });
+                if ui.add(btn).clicked() {
+                    pending.push(ApiCommand::UpdateHardwareProfile(json!({ "cpu_worker_threads": th })));
+                }
+            }
+        });
 
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
@@ -581,6 +631,22 @@ pub fn render_diagnostics_tab(
         let vram_s = if s.vram_pct.len() >= 2 { &s.vram_pct } else { &hw.history.vram_pct };
         let cpu_s = if s.cpu_util.len() >= 2 { &s.cpu_util } else { &hw.history.cpu_util };
         let ram_s = if s.ram_pct.len() >= 2 { &s.ram_pct } else { &hw.history.ram_pct };
+        let gen_jobs: Vec<_> = hw.processes_state.items.iter().filter(|p| p.group == "generation").collect();
+        if !gen_jobs.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Inspect Job:").size(9.8).color(TEXT_MUTED));
+                for j in gen_jobs.iter().take(4) {
+                    let act = app.rm_hist_job_id == j.id;
+                    let b = egui::Button::new(RichText::new(truncate_str(&j.name, 22)).size(9.2))
+                        .fill(if act { ACCENT_PURPLE } else { BG_ELEVATED });
+                    if ui.add(b).clicked() {
+                        app.rm_hist_job_id = j.id.clone();
+                        pending.push(ApiCommand::RefreshResourcesJob { job_id: j.id.clone() });
+                    }
+                }
+            });
+            ui.add_space(3.0);
+        }
         paint_multi_graph_ex(
             ui,
             125.0,

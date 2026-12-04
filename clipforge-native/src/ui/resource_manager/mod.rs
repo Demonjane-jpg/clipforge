@@ -93,7 +93,7 @@ pub fn paint_multi_graph_ex(
     smooth: bool,
 ) {
     let w = ui.available_width().max(180.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 7.0, BG_ROOT);
     p.rect_stroke(rect, 7.0, Stroke::new(1.0_f32, BORDER_SUBTLE), egui::StrokeKind::Inside);
@@ -173,6 +173,42 @@ pub fn paint_multi_graph_ex(
             egui::FontId::proportional(11.0),
             TEXT_MUTED,
         );
+    } else if let Some(hover_pos) = resp.hover_pos() {
+        if inner.contains(hover_pos) {
+            let max_n = series.iter().map(|(v, _, _)| v.len()).max().unwrap_or(0);
+            if max_n >= 2 {
+                let frac_x = ((hover_pos.x - inner.left()) / inner.width().max(1.0)).clamp(0.0, 1.0);
+                let idx = ((frac_x * (max_n - 1) as f32).round() as usize).min(max_n - 1);
+                let cx = inner.left() + (idx as f32 / (max_n - 1) as f32) * inner.width();
+                p.line_segment(
+                    [Pos2::new(cx, inner.top()), Pos2::new(cx, inner.bottom())],
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 150)),
+                );
+                let mut parts: Vec<String> = Vec::new();
+                for (vals, col, max_val) in series {
+                    if let Some(Some(v)) = vals.get(idx) {
+                        let denom = max_val.max(1.0);
+                        let cy = inner.bottom() - (v.clamp(0.0, denom) / denom) * inner.height();
+                        p.circle_filled(Pos2::new(cx, cy), 3.2, *col);
+                        parts.push(format!("{v:.1}"));
+                    }
+                }
+                if !parts.is_empty() {
+                    let tip = format!("Sample #{}: {}", idx + 1, parts.join(" · "));
+                    let box_w = (tip.len() as f32 * 5.8 + 14.0).min(inner.width() - 8.0);
+                    let tx = (cx + 8.0).min(inner.right() - box_w - 2.0).max(inner.left() + 2.0);
+                    let tip_rect = egui::Rect::from_min_size(Pos2::new(tx, inner.top() + 2.0), Vec2::new(box_w, 18.0));
+                    p.rect_filled(tip_rect, 4.0, Color32::from_rgba_unmultiplied(15, 23, 42, 230));
+                    p.text(
+                        tip_rect.left_center() + Vec2::new(6.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        tip,
+                        egui::FontId::monospace(9.5),
+                        Color32::WHITE,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -256,6 +292,16 @@ pub fn render_resource_manager_contents(app: &mut ClipForgeApp, ui: &mut egui::U
             if ui.small_button("✕").on_hover_text("Close Resource Manager").clicked() {
                 app.show_hardware_popover = false;
             }
+            if !is_docked {
+                let min_lbl = if app.rm_minimized { "▢" } else { "—" };
+                if ui
+                    .small_button(min_lbl)
+                    .on_hover_text(if app.rm_minimized { "Restore Resource Manager" } else { "Minimize to compact bar" })
+                    .clicked()
+                {
+                    app.rm_minimized = !app.rm_minimized;
+                }
+            }
             let gear_btn = egui::Button::new(RichText::new("⚙").size(12.0))
                 .fill(if app.rm_show_settings { ACCENT_BLUE } else { BG_ELEVATED });
             if ui
@@ -307,6 +353,21 @@ pub fn render_resource_manager_contents(app: &mut ClipForgeApp, ui: &mut egui::U
 
     ui.add_space(4.0);
     ui.separator();
+
+    if app.rm_minimized && !is_docked {
+        let r = &hw.readings;
+        ui.horizontal_wrapped(|ui| {
+            let g_s = r.gpu_util_pct.map(|v| format!("GPU {v:.0}%")).unwrap_or_else(|| "GPU N/A".into());
+            let v_s = r.vram_pct.map(|v| format!("VRAM {v:.0}%")).unwrap_or_else(|| "VRAM N/A".into());
+            let c_s = r.cpu_util_pct.map(|v| format!("CPU {v:.0}%")).unwrap_or_else(|| "CPU N/A".into());
+            let m_s = r.ram_pct.map(|v| format!("RAM {v:.0}%")).unwrap_or_else(|| "RAM N/A".into());
+            ui.label(RichText::new(format!("{g_s}  ·  {v_s}  ·  {c_s}  ·  {m_s}")).monospace().size(10.5).color(ACCENT_CYAN));
+        });
+        for cmd in pending {
+            app.api.send(cmd);
+        }
+        return;
+    }
 
     // 2. Collapsible Monitoring Settings Panel (opened by Header Gear ⚙ — NOT an 8th tab!)
     if app.rm_show_settings {
@@ -672,6 +733,10 @@ fn render_monitoring_settings_panel(
             if ui.checkbox(&mut red_mot, "Reduced motion").changed() {
                 pending.push(ApiCommand::UpdateMonitoringSettings(json!({ "reduced_motion": red_mot })));
             }
+            let mut sounds = m.notification_sounds;
+            if ui.checkbox(&mut sounds, "Alert sounds").changed() {
+                pending.push(ApiCommand::UpdateMonitoringSettings(json!({ "notification_sounds": sounds })));
+            }
             ui.separator();
             ui.label(RichText::new("Density:").size(10.0).color(TEXT_MUTED));
             for (d, lbl) in [("compact", "Compact"), ("comfortable", "Comfortable")] {
@@ -679,6 +744,41 @@ fn render_monitoring_settings_panel(
                     .fill(if m.density == d { ACCENT_BLUE } else { BG_ELEVATED });
                 if ui.add(b).clicked() {
                     pending.push(ApiCommand::UpdateMonitoringSettings(json!({ "density": d })));
+                }
+            }
+            ui.separator();
+            ui.label(RichText::new("Theme:").size(10.0).color(TEXT_MUTED));
+            for (t, lbl) in [("dark", "Dark"), ("midnight", "Midnight"), ("light", "Light")] {
+                let b = egui::Button::new(RichText::new(lbl).size(9.8))
+                    .fill(if m.theme_mode == t { ACCENT_BLUE } else { BG_ELEVATED });
+                if ui.add(b).clicked() {
+                    pending.push(ApiCommand::UpdateMonitoringSettings(json!({ "theme_mode": t })));
+                }
+            }
+            ui.separator();
+            ui.label(RichText::new("Graph Palette:").size(10.0).color(TEXT_MUTED));
+            for (p, lbl) in [("default", "Default"), ("colorblind", "Colorblind"), ("vivid", "Vivid")] {
+                let b = egui::Button::new(RichText::new(lbl).size(9.8))
+                    .fill(if m.graph_palette == p { ACCENT_BLUE } else { BG_ELEVATED });
+                if ui.add(b).clicked() {
+                    pending.push(ApiCommand::UpdateMonitoringSettings(json!({ "graph_palette": p })));
+                }
+            }
+        });
+
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Overview Cards:").size(10.0).color(TEXT_MUTED));
+            for (cid, clbl) in [(0usize, "GPU"), (1, "VRAM"), (2, "CPU"), (3, "RAM"), (4, "Storage"), (5, "Power")] {
+                let mut vis = !m.hidden_overview_cards.contains(&cid);
+                if ui.checkbox(&mut vis, clbl).changed() {
+                    let mut next = m.hidden_overview_cards.clone();
+                    if vis {
+                        next.retain(|&x| x != cid);
+                    } else if !next.contains(&cid) {
+                        next.push(cid);
+                    }
+                    pending.push(ApiCommand::UpdateMonitoringSettings(json!({ "hidden_overview_cards": next })));
                 }
             }
         });

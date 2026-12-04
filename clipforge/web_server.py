@@ -617,6 +617,14 @@ class HardwareProfileRequest(BaseModel):
     max_concurrent_jobs: int | None = None
     pause_queue_on_high_vram: bool | None = None
     enable_cpu_offload: bool | None = None
+    sequential_model_loading: bool | None = None
+    tiled_vae: bool | None = None
+    memory_efficient_attention: bool | None = None
+    precision_override: str | None = None
+    cpu_worker_threads: int | None = None
+    auto_switch_profile: bool | None = None
+    custom_cache_dir: str | None = None
+    custom_temp_dir: str | None = None
     max_cache_gb: float | None = None
     min_free_disk_gb: float | None = None
 
@@ -655,6 +663,12 @@ class MonitoringSettingsRequest(BaseModel):
     default_display_mode: str | None = None
     remember_layout: bool | None = None
     last_opened_tab: int | None = None
+    theme_mode: str | None = None
+    graph_palette: str | None = None
+    notification_sounds: bool | None = None
+    hidden_overview_cards: list[int] | None = None
+    window_pos: list[float] | None = None
+    window_size: list[float] | None = None
 
 
 class QueueActionRequest(BaseModel):
@@ -679,6 +693,7 @@ class CompatibilityCheckRequest(BaseModel):
     resolution: str = "1024x1024"
     batch_size: int = 1
     num_frames: int = 49
+    context_length: int = 4096
     enable_offload: bool = False
 
 
@@ -2644,12 +2659,21 @@ async def api_hardware_clear_benchmarks() -> dict[str, Any]:
 
 
 @app.get("/api/resources/snapshot")
-async def api_resources_snapshot(range: str = "60s", include_compat: bool = True) -> dict[str, Any]:
+async def api_resources_snapshot(
+    range: str = "60s",
+    include_compat: bool = True,
+    start_ts: float | None = None,
+    end_ts: float | None = None,
+    job_id: str | None = None,
+) -> dict[str, Any]:
     rm = _sync_rm()
     return await asyncio.to_thread(
         rm.get_full_snapshot,
         range_key=range,
         include_compatibility=include_compat,
+        start_ts=start_ts,
+        end_ts=end_ts,
+        job_id=job_id,
     )
 
 
@@ -2687,9 +2711,21 @@ async def api_resources_check_compat(req: CompatibilityCheckRequest) -> dict[str
         resolution=req.resolution,
         batch_size=req.batch_size,
         num_frames=req.num_frames,
+        context_length=req.context_length,
         enable_offload=req.enable_offload,
     )
     return {"evaluation": evaluation}
+
+
+@app.get("/api/resources/compatibility/export")
+async def api_resources_export_compat(format: str = "txt") -> Response:
+    rm = _sync_rm()
+    content, media_type, filename = await asyncio.to_thread(rm.export_compatibility_report, format)
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.post("/api/resources/processes/{proc_id:path}/action")

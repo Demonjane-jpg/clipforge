@@ -97,9 +97,10 @@ pub fn render_hardware_tab(
                 stat_cell(
                     ui,
                     "Cores / Threads",
-                    &match cpu.physical_cores {
-                        Some(p) => format!("{p} physical / {} logical", cpu.logical_threads),
-                        None => format!("{} logical threads", cpu.logical_threads),
+                    &match (cpu.physical_cores, cpu.p_cores, cpu.e_cores) {
+                        (Some(p), Some(pc), Some(ec)) => format!("{p}C ({pc}P+{ec}E) / {}T", cpu.logical_threads),
+                        (Some(p), _, _) => format!("{p} physical / {} logical", cpu.logical_threads),
+                        _ => format!("{} logical threads", cpu.logical_threads),
                     },
                     TEXT_PRIMARY,
                 );
@@ -134,14 +135,19 @@ pub fn render_hardware_tab(
             ui.label(RichText::new("Per-Core Utilization").size(9.8).color(TEXT_MUTED));
             ui.horizontal_wrapped(|ui| {
                 for (ci, &u) in cpu.per_core_util.iter().take(32).enumerate() {
+                    let clk_s = cpu.per_core_clocks_mhz.get(ci).map(|m| format!("@{m}MHz")).unwrap_or_default();
                     ui.label(
-                        RichText::new(format!("C{ci}:{u:.0}%"))
+                        RichText::new(format!("C{ci}:{u:.0}%{clk_s}"))
                             .monospace()
                             .size(9.2)
                             .color(bar_color(u)),
                     );
                 }
             });
+        }
+        if hw.history.cpu_util.len() >= 2 {
+            ui.add_space(5.0);
+            paint_multi_graph(ui, 44.0, &[(&hw.history.cpu_util, ACCENT_AMBER, 100.0)]);
         }
     });
     ui.add_space(7.0);
@@ -216,6 +222,10 @@ pub fn render_hardware_tab(
                 stat_cell(ui, "Speed / Type", &if mem.mem_type.is_empty() { spd } else { format!("{} {}", mem.mem_type, spd) }, TEXT_MUTED);
                 ui.end_row();
             });
+        if hw.history.ram_pct.len() >= 2 {
+            ui.add_space(5.0);
+            paint_multi_graph(ui, 44.0, &[(&hw.history.ram_pct, ACCENT_GREEN, 100.0)]);
+        }
     });
     ui.add_space(7.0);
 
@@ -243,6 +253,21 @@ pub fn render_hardware_tab(
             });
             progress_bar_slim(ui, (d.pct / 100.0) as f32, bar_color(d.pct));
             ui.add_space(4.0);
+        }
+        if !st.physical_disks.is_empty() {
+            ui.separator();
+            ui.label(RichText::new("Physical Drives & Health").strong().size(10.2).color(TEXT_PRIMARY));
+            for pd in &st.physical_disks {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&pd.model).strong().size(9.8).color(Color32::WHITE));
+                    badge(ui, &pd.drive_type, ACCENT_BLUE);
+                    let hcol = if pd.health.eq_ignore_ascii_case("healthy") { ACCENT_GREEN } else { ACCENT_AMBER };
+                    badge(ui, &pd.health, hcol);
+                    if let Some(sz) = pd.size_gb {
+                        ui.label(RichText::new(format!("{sz:.0} GB")).monospace().size(9.5).color(TEXT_MUTED));
+                    }
+                });
+            }
         }
         if !st.folders.is_empty() {
             ui.separator();
@@ -313,8 +338,20 @@ pub fn render_hardware_tab(
                     &net.total_upload_mb.map(|mb| if mb >= 1024.0 { format!("{:.2} GB", mb / 1024.0) } else { format!("{mb:.1} MB") }).unwrap_or_else(|| "Unavailable".into()),
                     if net.total_upload_mb.is_some() { TEXT_PRIMARY } else { TEXT_MUTED },
                 );
+                if compact { ui.end_row(); }
+                stat_cell(
+                    ui,
+                    "Link Speed",
+                    &net.link_speed_mbps.map(|m| if m >= 1000 { format!("{:.1} Gbps", m as f64 / 1000.0) } else { format!("{m} Mbps") }).unwrap_or_else(|| "Unavailable".into()),
+                    if net.link_speed_mbps.is_some() { ACCENT_CYAN } else { TEXT_MUTED },
+                );
                 ui.end_row();
             });
+        if hw.history_window.series.net_down_mbps.len() >= 2 {
+            ui.add_space(5.0);
+            let nmax = hw.history_window.series.net_down_mbps.iter().filter_map(|v| *v).fold(25.0_f32, f32::max);
+            paint_multi_graph(ui, 44.0, &[(&hw.history_window.series.net_down_mbps, Color32::from_rgb(56, 189, 248), nmax)]);
+        }
     });
 }
 

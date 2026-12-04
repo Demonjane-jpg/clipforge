@@ -371,6 +371,15 @@ pub fn render_processes_tab(
                 ui.label(RichText::new(truncate_str(&p.name, 40)).strong().size(11.2).color(Color32::WHITE));
                 badge(ui, &p.status, st_col);
                 badge(ui, &p.category, BG_ELEVATED);
+                if p.priority == "high" {
+                    badge(ui, "High Priority", ACCENT_AMBER);
+                } else if p.priority == "low" {
+                    badge(ui, "Low Priority", TEXT_MUTED);
+                }
+                if let (Some(st_n), Some(st_tot)) = (p.step, p.total_steps) {
+                    let spd = p.it_per_sec.map(|v| format!(" · {v:.2} it/s")).unwrap_or_default();
+                    badge(ui, &format!("Step {st_n}/{st_tot}{spd}"), ACCENT_CYAN);
+                }
                 if let Some(pid) = p.pid {
                     ui.label(RichText::new(format!("PID {pid}")).monospace().size(9.5).color(TEXT_MUTED));
                 }
@@ -383,6 +392,38 @@ pub fn render_processes_tab(
                         action: "cancel".into(),
                         confirmed: true,
                     });
+                }
+                if p.can_restart && ui.small_button("↻ Restart").clicked() {
+                    pending.push(ApiCommand::ProcessAction {
+                        proc_id: p.id.clone(),
+                        action: "restart".into(),
+                        confirmed: true,
+                    });
+                }
+                if p.can_reorder {
+                    if ui.small_button("▲").on_hover_text("Move up in queue").clicked() {
+                        pending.push(ApiCommand::ProcessAction {
+                            proc_id: p.id.clone(),
+                            action: "move_up".into(),
+                            confirmed: true,
+                        });
+                    }
+                    if ui.small_button("▼").on_hover_text("Move down in queue").clicked() {
+                        pending.push(ApiCommand::ProcessAction {
+                            proc_id: p.id.clone(),
+                            action: "move_down".into(),
+                            confirmed: true,
+                        });
+                    }
+                    let next_prio = if p.priority == "high" { "priority_normal" } else { "priority_high" };
+                    let p_lbl = if p.priority == "high" { "Normal Prio" } else { "⬆ High Prio" };
+                    if ui.small_button(p_lbl).clicked() {
+                        pending.push(ApiCommand::ProcessAction {
+                            proc_id: p.id.clone(),
+                            action: next_prio.into(),
+                            confirmed: true,
+                        });
+                    }
                 }
                 if p.can_pause && ui.small_button("⏸ Pause").clicked() {
                     pending.push(ApiCommand::ProcessAction {
@@ -400,6 +441,16 @@ pub fn render_processes_tab(
                 }
                 if p.can_force_stop && ui.small_button("⛔ Force Stop").clicked() {
                     app.rm_confirm_stop = Some((p.id.clone(), p.name.clone()));
+                }
+                if !p.logs.is_empty() {
+                    let open = app.rm_expanded_proc_logs.contains(&p.id);
+                    if ui.small_button(if open { "📜 Hide Logs" } else { "📜 Logs" }).clicked() {
+                        if open {
+                            app.rm_expanded_proc_logs.remove(&p.id);
+                        } else {
+                            app.rm_expanded_proc_logs.insert(p.id.clone());
+                        }
+                    }
                 }
                 if ui.small_button("📋 Copy").clicked() {
                     let txt = format!(
@@ -435,6 +486,18 @@ pub fn render_processes_tab(
             }
             if let Some(err) = &p.error {
                 ui.label(RichText::new(format!("⚠ {err}")).size(9.8).color(ACCENT_RED));
+            }
+            if app.rm_expanded_proc_logs.contains(&p.id) && !p.logs.is_empty() {
+                ui.add_space(3.0);
+                egui::Frame::new()
+                    .fill(BG_ROOT)
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        for ln in p.logs.iter().rev().take(8).rev() {
+                            ui.label(RichText::new(ln).monospace().size(9.0).color(TEXT_MUTED));
+                        }
+                    });
             }
         });
         ui.add_space(5.0);

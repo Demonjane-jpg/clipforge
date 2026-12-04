@@ -5777,6 +5777,8 @@ function renderSettingsDrawer(hw) {
     chipGroup("Temp warning threshold", [[75, "75°C"], [83, "83°C"], [88, "88°C"], [92, "92°C"]], Math.round(Number(m.warn_temp_c || 83)), "warn_temp_c"),
     chipGroup("History retention", [[24, "24h"], [168, "7d"], [720, "30d"]], Number(m.history_retention_hours || 24), "history_retention_hours"),
     chipGroup("Graph smoothing", [[false, "Off"], [true, "On"]], Boolean(m.graph_smoothing), "graph_smoothing"),
+    chipGroup("Theme", [["dark", "Dark"], ["midnight", "Midnight"], ["light", "Light"]], m.theme_mode || "dark", "theme_mode"),
+    chipGroup("Graph palette", [["default", "Default"], ["colorblind", "Colorblind"], ["vivid", "Vivid"]], m.graph_palette || "default", "graph_palette"),
   );
 
   const sensRow = rmEl("div", "downloads-settings-row");
@@ -5963,7 +5965,8 @@ function renderResourceManagerBody(hw) {
     }
     const cpu = det.cpu || {};
     const cc = rmEl("div", "rm-card");
-    cc.append(rmEl("div", "rm-card-title", `Processor — ${cpu.name || s.cpu_name || "CPU"}`), rmEl("div", "downloads-item-sub", `Util: ${hwNum(cpu.util_pct) !== null ? `${Math.round(cpu.util_pct)}%` : "Unavailable"} · Temp: ${rmFmtTemp(cpu.temp_c, tu)} · Clock: ${hwNum(cpu.clock_mhz) !== null ? `${cpu.clock_mhz} MHz` : "Unavailable"} · Threads: ${cpu.logical_threads || s.cpu_threads || 0}`));
+    const coreTxt = cpu.p_cores && cpu.e_cores ? `${cpu.physical_cores}C (${cpu.p_cores}P+${cpu.e_cores}E) / ${cpu.logical_threads || s.cpu_threads || 0}T` : `${cpu.logical_threads || s.cpu_threads || 0}T`;
+    cc.append(rmEl("div", "rm-card-title", `Processor — ${cpu.name || s.cpu_name || "CPU"}`), rmEl("div", "downloads-item-sub", `Util: ${hwNum(cpu.util_pct) !== null ? `${Math.round(cpu.util_pct)}%` : "Unavailable"} · Temp: ${rmFmtTemp(cpu.temp_c, tu)} · Clock: ${hwNum(cpu.clock_mhz) !== null ? `${cpu.clock_mhz} MHz` : "Unavailable"} · Cores: ${coreTxt}`));
     el.rmTabContent.append(cc);
 
     const mem = det.memory || {};
@@ -5977,13 +5980,17 @@ function renderResourceManagerBody(hw) {
     for (const d of st.drives || []) {
       sc.append(rmEl("div", "downloads-item-sub", `${d.volume} (${d.label}): ${Math.round(d.free_gb)} GB free / ${Math.round(d.total_gb)} GB (${Math.round(d.pct)}%)`));
     }
+    for (const pd of st.physical_disks || []) {
+      sc.append(rmEl("div", "downloads-item-sub", `Drive: ${pd.model} (${pd.drive_type} · ${pd.health}${pd.size_gb ? ` · ${Math.round(pd.size_gb)} GB` : ""})`));
+    }
     el.rmTabContent.append(sc);
 
     const net = det.network || {};
     const nc = rmEl("div", "rm-card");
     const totDown = hwNum(net.total_download_mb) !== null ? `${net.total_download_mb} MB` : "Unavailable";
     const totUp = hwNum(net.total_upload_mb) !== null ? `${net.total_upload_mb} MB` : "Unavailable";
-    nc.append(rmEl("div", "rm-card-title", `Network — ${net.adapter || "Adapter"}`), rmEl("div", "downloads-item-sub", `Down: ${hwNum(net.download_mbps) !== null ? `${net.download_mbps} MB/s` : "Unavailable"} · Up: ${hwNum(net.upload_mbps) !== null ? `${net.upload_mbps} MB/s` : "Unavailable"} · Session: ↓${totDown} / ↑${totUp} · Model Traffic: ${net.clipforge_download_mbps || 0} MB/s`));
+    const linkS = hwNum(net.link_speed_mbps) !== null ? ` · Link: ${net.link_speed_mbps >= 1000 ? `${(net.link_speed_mbps / 1000).toFixed(1)} Gbps` : `${net.link_speed_mbps} Mbps`}` : "";
+    nc.append(rmEl("div", "rm-card-title", `Network — ${net.adapter || "Adapter"}`), rmEl("div", "downloads-item-sub", `Down: ${hwNum(net.download_mbps) !== null ? `${net.download_mbps} MB/s` : "Unavailable"} · Up: ${hwNum(net.upload_mbps) !== null ? `${net.upload_mbps} MB/s` : "Unavailable"} · Session: ↓${totDown} / ↑${totUp}${linkS} · Model Traffic: ${net.clipforge_download_mbps || 0} MB/s`));
     el.rmTabContent.append(nc);
     return;
   }
@@ -6035,14 +6042,32 @@ function renderResourceManagerBody(hw) {
       const card = rmEl("div", "rm-card");
       const r1 = rmEl("div", "downloads-settings-row");
       r1.append(rmEl("span", "rm-card-title", `${p.name} (${p.status})`), rmEl("span", "downloads-mini-tag", p.category));
-      const r2 = rmEl("div", "downloads-item-sub", `Backend: ${p.backend} · VRAM: ${p.vram_mb != null ? rmFmtMemGb(p.vram_mb / 1024, mu) : "Unavailable"} · RAM: ${p.ram_mb != null ? rmFmtMemGb(p.ram_mb / 1024, mu) : "Unavailable"} · ${p.stage || ""}`);
+      const stepTxt = p.step != null && p.total_steps != null ? ` · Step ${p.step}/${p.total_steps}${p.it_per_sec ? ` (${p.it_per_sec} it/s)` : ""}` : "";
+      const r2 = rmEl("div", "downloads-item-sub", `Backend: ${p.backend} · VRAM: ${p.vram_mb != null ? rmFmtMemGb(p.vram_mb / 1024, mu) : "Unavailable"} · RAM: ${p.ram_mb != null ? rmFmtMemGb(p.ram_mb / 1024, mu) : "Unavailable"}${stepTxt} · ${p.stage || ""}`);
       card.append(r1, r2);
+      const actRow = rmEl("div", "downloads-chip-row");
       if (p.can_cancel) {
         const cBtn = rmEl("button", "btn btn-ghost btn-xs", "✕ Cancel");
         cBtn.type = "button";
         cBtn.addEventListener("click", () => postHwAction(`/api/resources/processes/${encodeURIComponent(p.id)}/action`, { action: "cancel", confirmed: true }));
-        card.append(cBtn);
+        actRow.append(cBtn);
       }
+      if (p.can_restart) {
+        const rBtn = rmEl("button", "btn btn-ghost btn-xs", "↻ Restart");
+        rBtn.type = "button";
+        rBtn.addEventListener("click", () => postHwAction(`/api/resources/processes/${encodeURIComponent(p.id)}/action`, { action: "restart", confirmed: true }));
+        actRow.append(rBtn);
+      }
+      if (p.can_reorder) {
+        const uBtn = rmEl("button", "btn btn-ghost btn-xs", "▲");
+        uBtn.type = "button";
+        uBtn.addEventListener("click", () => postHwAction(`/api/resources/processes/${encodeURIComponent(p.id)}/action`, { action: "move_up", confirmed: true }));
+        const dBtn = rmEl("button", "btn btn-ghost btn-xs", "▼");
+        dBtn.type = "button";
+        dBtn.addEventListener("click", () => postHwAction(`/api/resources/processes/${encodeURIComponent(p.id)}/action`, { action: "move_down", confirmed: true }));
+        actRow.append(uBtn, dBtn);
+      }
+      if (actRow.childNodes.length) card.append(actRow);
       el.rmTabContent.append(card);
     }
     return;
@@ -6062,7 +6087,10 @@ function renderResourceManagerBody(hw) {
     const rechk = rmEl("button", "btn btn-ghost btn-xs", "🔄 Recheck");
     rechk.type = "button";
     rechk.addEventListener("click", () => postHwAction("/api/resources/recheck"));
-    bActs.append(togAll, rechk);
+    const expC = rmEl("a", "btn btn-ghost btn-xs", "📥 Export");
+    expC.href = withToken("/api/resources/compatibility/export?format=txt");
+    expC.download = "clipforge_compatibility.txt";
+    bActs.append(togAll, rechk, expC);
     bHead.append(bActs);
     bc.append(bHead);
     for (const b of (hw.backends || []).filter((x) => hwUiState.showAllBackends || x.relevant !== false)) {
@@ -6160,6 +6188,15 @@ function renderResourceManagerBody(hw) {
       rrow.append(b);
     }
     pc.append(rrow);
+    const advRow = rmEl("div", "downloads-chip-row");
+    for (const [key, lbl] of [["sequential_model_loading", "Sequential Load"], ["tiled_vae", "Tiled VAE"], ["memory_efficient_attention", "Mem-Eff Attn"], ["auto_switch_profile", "Auto-Switch"]]) {
+      const on = Boolean(ps[key]);
+      const b = rmEl("button", `btn btn-ghost btn-xs ${on ? "active-chip" : ""}`, `${on ? "✓ " : ""}${lbl}`);
+      b.type = "button";
+      b.addEventListener("click", () => postHwAction("/api/hardware/profile", { [key]: !on }));
+      advRow.append(b);
+    }
+    pc.append(advRow);
     const cleanBtn = rmEl("button", "btn btn-secondary btn-xs", "🗑 Clean Temp Cache");
     cleanBtn.type = "button";
     cleanBtn.addEventListener("click", () => postHwAction("/api/resources/storage/clean-temp"));

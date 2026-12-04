@@ -747,10 +747,17 @@ class ResourceManager:
                     "eta_sec": eta,
                     "backend": "ComfyUI" if kind in ("image", "video", "audio") else "Local Engine",
                     "error": j.get("error"),
+                    "priority": str(j.get("priority") or "normal"),
+                    "step": j.get("step"),
+                    "total_steps": j.get("total_steps"),
+                    "it_per_sec": j.get("it_per_sec"),
+                    "logs": list(j.get("logs") or []),
                     "can_cancel": st in ("running", "queued"),
                     "can_pause": False,
                     "can_resume": False,
                     "can_force_stop": False,
+                    "can_restart": st in ("failed", "canceled"),
+                    "can_reorder": st == "queued",
                 }
             )
 
@@ -965,12 +972,24 @@ class ResourceManager:
         if proc_id.startswith("svc:"):
             return {"ok": False, "message": "Refused: cannot terminate core ClipForge server or unrelated system processes."}
 
-        # Generation job action
+        # Generation job actions
         if act == "cancel":
             ok = job_manager.cancel(proc_id)
             if ok:
                 self.log_event("info", "job", f"Canceled generation job {proc_id}")
             return {"ok": ok, "message": "Generation job canceled." if ok else "Job is no longer active."}
+        if act == "restart":
+            res = job_manager.restart_job(proc_id)
+            if res.get("ok"):
+                self.log_event("info", "job", f"Re-queued generation job {proc_id}")
+            return res
+        if act in ("move_up", "move_down"):
+            ok = job_manager.reorder_job(proc_id, "up" if act == "move_up" else "down")
+            return {"ok": ok, "message": "Reordered queued job." if ok else "Could not move job."}
+        if act in ("priority_high", "priority_normal", "priority_low"):
+            prio = act.split("_", 1)[1]
+            ok = job_manager.set_priority(proc_id, prio)
+            return {"ok": ok, "message": f"Set job priority to {prio}." if ok else "Job not found."}
         return {"ok": False, "message": f"Unsupported action '{act}' for process '{proc_id}'."}
 
     # ------------------------------------------------------------------
@@ -1175,6 +1194,7 @@ class ResourceManager:
         resolution: str = "1024x1024",
         batch_size: int = 1,
         num_frames: int = 49,
+        context_length: int = 4096,
         enable_offload: bool = False,
         vram_gb_override: float | None = None,
         free_vram_gb_override: float | None = None,
@@ -1231,10 +1251,11 @@ class ResourceManager:
         px_scale = max(0.75, min(2.4, (w * h) / (1024.0 * 1024.0)))
         batch_scale = 1.0 + max(0, min(8, int(batch_size)) - 1) * 0.22
         frame_scale = (1.0 + max(0, int(num_frames) - 49) / 96.0 * 0.35) if kind == "video" else 1.0
+        ctx_extra_gb = max(0.0, (int(context_length) - 4096) / 4096.0) * 0.65 if int(context_length) > 4096 else 0.0
         offload_factor = 0.72 if enable_offload else 1.0
 
         est_min = round(base_vram * offload_factor, 1)
-        est_max = round(base_vram * px_scale * batch_scale * frame_scale * offload_factor + 1.2, 1)
+        est_max = round((base_vram * px_scale * batch_scale * frame_scale + ctx_extra_gb) * offload_factor + 1.2, 1)
 
         # Check storage & dependencies
         comfy_missing = missing_comfy_override if missing_comfy_override is not None else (not (COMFYUI_DIR / "main.py").is_file() and kind in ("image", "video", "audio"))
@@ -1332,9 +1353,43 @@ class ResourceManager:
             "resolution": resolution,
             "batch_size": int(batch_size),
             "num_frames": int(num_frames),
+            "context_length": int(context_length),
             "enable_offload": bool(enable_offload),
             "recommendations": recs,
         }
+
+    def export_compatibility_report(self, fmt: str = "txt") -> tuple[str, str, str]:
+        """Export a privacy-sanitized compatibility summary (backends, dependencies, model library)."""
+        hw_snap = self._hw.get_snapshot(include_compatibility=True)
+        deps_info = self._probe_backends_and_dependencies()
+        safe = sanitize_diagnostic_obj(
+            {
+                "generated_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+                "specs": hw_snap["specs"],
+                "backends": deps_info["backends"],
+                "dependencies": deps_info["dependencies"],
+                "compatibility": hw_snap["compatibility"],
+            }
+        )
+        if (fmt or "txt").lower() == "json":
+            return json.dumps(safe, indent=2), "application/json", "clipforge_compatibility.json"
+        sp = safe["specs"]
+        lines = [
+            "=== ClipForge Hardware & Model Compatibility Report ===",
+            f"Generated: {safe['generated_at']}",
+            f"GPU:       {sp.get('gpu_name')} ({sp.get('vram_total_gb') or 'N/A'} GB VRAM)",
+            f"CPU:       {sp.get('cpu_name')} ({sp.get('cpu_threads')} threads)",
+            f"RAM:       {sp.get('ram_total_gb') or 'N/A'} GB",
+            "",
+            "--- Acceleration Backends ---",
+        ]
+        for b in safe["backends"]:
+            lines.append(f"  - {b['name']}: {b['status']} {b.get('detail', '')}".rstrip())
+        lines.append("")
+        lines.append("--- Model Compatibility ---")
+        for c in safe["compatibility"]:
+            lines.append(f"  - {c['name']} ({c['kind']}): {c['status']} (Est. VRAM {c['est_vram_gb']} GB)")
+        return "\n".join(lines) + "\n", "text/plain", "clipforge_compatibility.txt"
 
     # ------------------------------------------------------------------
     # System Health & Warnings Engine
@@ -1448,6 +1503,38 @@ class ResourceManager:
                     "action_label": "Check Compatibility",
                 }
             )
+
+        cpu_pct = r.get("cpu_util_pct")
+        gpu_pct = r.get("gpu_util_pct")
+        if cpu_pct is not None and gpu_pct is not None and cpu_pct >= 90.0 and gpu_pct <= 45.0:
+            warnings.append(
+                {
+                    "id": "cpu_bottleneck",
+                    "severity": "warning",
+                    "title": "Potential CPU Bottleneck",
+                    "detail": f"CPU is at {cpu_pct:.0f}% while GPU is at {gpu_pct:.0f}%. Data preprocessing or encoding may be saturating the CPU.",
+                    "action_id": "open_processes",
+                    "action_label": "Inspect Processes",
+                }
+            )
+
+        try:
+            from .generator import job_manager as _jm
+
+            failed_cnt = sum(1 for j in _jm.list_jobs() if j.get("status") == "failed")
+            if failed_cnt > 0:
+                warnings.append(
+                    {
+                        "id": "failed_jobs",
+                        "severity": "warning",
+                        "title": f"{failed_cnt} Failed Generation Job{'s' if failed_cnt != 1 else ''}",
+                        "detail": "Open the Processes tab to inspect logs or restart failed jobs.",
+                        "action_id": "open_processes",
+                        "action_label": "Open Processes",
+                    }
+                )
+        except Exception:
+            pass
 
         if mon.paused or not mon.enabled:
             overall = "Monitoring paused"
@@ -1635,7 +1722,15 @@ class ResourceManager:
     # ------------------------------------------------------------------
     # Unified Resource Manager Snapshot (Single Shared Telemetry Endpoint)
     # ------------------------------------------------------------------
-    def get_full_snapshot(self, *, range_key: str = "60s", include_compatibility: bool = True) -> dict[str, Any]:
+    def get_full_snapshot(
+        self,
+        *,
+        range_key: str = "60s",
+        include_compatibility: bool = True,
+        start_ts: float | None = None,
+        end_ts: float | None = None,
+        job_id: str | None = None,
+    ) -> dict[str, Any]:
         self._ensure_events_loaded()
         hw_snap = self._hw.get_snapshot(include_compatibility=include_compatibility)
         detailed = self._hw.get_detailed_hardware_state()
@@ -1645,7 +1740,17 @@ class ResourceManager:
         procs_state = self.build_processes_state(comfy_info=comfy)
         deps_info = self._probe_backends_and_dependencies()
         health = self.evaluate_health(hw_snap=hw_snap, models_state=models_state, comfy_info=comfy)
-        hist_win = self._hw.get_history_for_range(range_key)
+        if job_id:
+            try:
+                from .generator import job_manager as _jm
+
+                jobj = _jm.get(job_id)
+                if jobj is not None:
+                    start_ts = float(jobj.created_at) - 5.0
+                    end_ts = float(getattr(jobj, "updated_at", time.time())) + 5.0
+            except Exception:
+                pass
+        hist_win = self._hw.get_history_for_range(range_key, start_ts=start_ts, end_ts=end_ts)
         stats = self._hw.get_session_statistics()
         folders = self._build_storage_folders()
 

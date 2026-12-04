@@ -4959,8 +4959,14 @@ class GenerationJob:
     preview_data_url: str | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
     created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
     result: dict[str, Any] | None = None
     error: str | None = None
+    priority: str = "normal"  # high | normal | low
+    step: int | None = None
+    total_steps: int | None = None
+    it_per_sec: float | None = None
+    logs: list[str] = field(default_factory=list)
 
 
 class GenerationJobManager:
@@ -5024,8 +5030,25 @@ class GenerationJobManager:
             job = self._jobs.get(job_id)
             if job:
                 prev_status = job.status
+                prev_msg = job.message
                 for k, v in kwargs.items():
                     setattr(job, k, v)
+                job.updated_at = time.time()
+                if job.message and job.message != prev_msg:
+                    ts_lbl = time.strftime("%H:%M:%S", time.localtime(job.updated_at))
+                    job.logs.append(f"[{ts_lbl}] {job.message}")
+                    if len(job.logs) > 40:
+                        del job.logs[: len(job.logs) - 40]
+                    import re as _re
+
+                    sm = _re.search(r"step\s+(\d+)\s*/\s*(\d+)", job.message, _re.I)
+                    if sm:
+                        st_n, st_tot = int(sm.group(1)), int(sm.group(2))
+                        job.step = st_n
+                        job.total_steps = st_tot
+                        elapsed = max(0.2, job.updated_at - job.created_at)
+                        if st_n > 0:
+                            job.it_per_sec = round(st_n / elapsed, 2)
                 if prev_status != "completed" and job.status == "completed":
                     dur = max(0.05, time.time() - float(getattr(job, "created_at", time.time())))
                     completed_info = (job.model, job.kind, dur)
@@ -5079,6 +5102,45 @@ class GenerationJobManager:
             pass
         return True
 
+    def set_priority(self, job_id: str, priority: str) -> bool:
+        p = (priority or "normal").lower()
+        if p not in ("high", "normal", "low"):
+            return False
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job:
+                return False
+            job.priority = p
+            job.updated_at = time.time()
+            return True
+
+    def reorder_job(self, job_id: str, direction: str) -> bool:
+        with self._lock:
+            keys = list(self._jobs.keys())
+            if job_id not in keys:
+                return False
+            idx = keys.index(job_id)
+            swap_idx = idx + 1 if direction == "up" else idx - 1
+            if swap_idx < 0 or swap_idx >= len(keys):
+                return False
+            keys[idx], keys[swap_idx] = keys[swap_idx], keys[idx]
+            self._jobs = {k: self._jobs[k] for k in keys}
+            return True
+
+    def restart_job(self, job_id: str) -> dict[str, Any]:
+        with self._lock:
+            old = self._jobs.get(job_id)
+            if not old or old.status not in ("failed", "canceled"):
+                return {"ok": False, "message": "Only failed or canceled jobs can be restarted."}
+            old.status = "queued"
+            old.progress_pct = 0
+            old.error = None
+            old.message = "Re-queued by user"
+            old.cancel_event = threading.Event()
+            old.updated_at = time.time()
+            old.logs.append(f"[{time.strftime('%H:%M:%S')}] Re-queued by user")
+            return {"ok": True, "job_id": old.id, "message": f"Re-queued job {old.id}."}
+
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
             return [
@@ -5091,6 +5153,12 @@ class GenerationJobManager:
                     "message": j.message,
                     "progress_pct": j.progress_pct,
                     "created_at": j.created_at,
+                    "updated_at": j.updated_at,
+                    "priority": j.priority,
+                    "step": j.step,
+                    "total_steps": j.total_steps,
+                    "it_per_sec": j.it_per_sec,
+                    "logs": list(j.logs[-20:]),
                     "preview_data_url": j.preview_data_url if j.status == "running" else None,
                     "result": j.result,
                     "error": j.error,

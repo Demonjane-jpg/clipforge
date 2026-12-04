@@ -28,7 +28,12 @@ pub fn render_overview_tab(
         .num_columns(cols)
         .spacing(Vec2::new(8.0, 8.0))
         .show(ui, |ui| {
-            let order = app.rm_card_order.clone();
+            let order: Vec<usize> = app
+                .rm_card_order
+                .iter()
+                .copied()
+                .filter(|id| !mon.hidden_overview_cards.contains(id))
+                .collect();
             for (pos, &card_id) in order.iter().enumerate() {
                 match card_id {
                     0 => {
@@ -173,6 +178,8 @@ pub fn render_overview_tab(
         let disk_s = &s.disk_read_mbps;
         let net_s = &s.net_down_mbps;
         let cputemp_s = &s.cpu_temp;
+        let shared_s = &s.shared_gpu_mb;
+        let gen_s = &s.gen_active;
 
         // Toggleable legend chips with live current values
         ui.horizontal_wrapped(|ui| {
@@ -185,7 +192,7 @@ pub fn render_overview_tab(
             let dsk_cur = r.disk_read_mbps.map(|v| format!(" {v:.0}MB/s")).unwrap_or_default();
             let net_cur = r.net_down_mbps.map(|v| format!(" {v:.1}MB/s")).unwrap_or_default();
             let ctmp_cur = r.cpu_temp_c.map(|_| format!(" {}", fmt_temp_opt(r.cpu_temp_c, &mon.temp_unit))).unwrap_or_default();
-            let line_meta: [(usize, String, Color32, bool); 9] = [
+            let line_meta: [(usize, String, Color32, bool); 11] = [
                 (0, format!("GPU{gpu_cur}"), ACCENT_CYAN, series_has_data(gpu_s)),
                 (1, format!("VRAM{vram_cur}"), ACCENT_PURPLE, series_has_data(vram_s)),
                 (2, format!("CPU{cpu_cur}"), ACCENT_AMBER, series_has_data(cpu_s)),
@@ -195,6 +202,8 @@ pub fn render_overview_tab(
                 (6, format!("Disk{dsk_cur}"), ACCENT_BLUE, series_has_data(disk_s)),
                 (7, format!("Net{net_cur}"), Color32::from_rgb(56, 189, 248), series_has_data(net_s)),
                 (8, format!("CPU Temp{ctmp_cur}"), Color32::from_rgb(251, 146, 60), series_has_data(cputemp_s)),
+                (9, "Shared VRAM".into(), Color32::from_rgb(232, 121, 249), series_has_data(shared_s)),
+                (10, "Gen Active".into(), Color32::from_rgb(250, 204, 21), series_has_data(gen_s)),
             ];
             for (idx, lbl, col, has) in line_meta {
                 let on = app.rm_visible_lines[idx];
@@ -229,6 +238,13 @@ pub fn render_overview_tab(
         }
         if app.rm_visible_lines[8] {
             active_series.push((cputemp_s, Color32::from_rgb(251, 146, 60), 100.0));
+        }
+        if app.rm_visible_lines[9] {
+            let smax = shared_s.iter().filter_map(|v| *v).fold(4096.0_f32, f32::max);
+            active_series.push((shared_s, Color32::from_rgb(232, 121, 249), smax));
+        }
+        if app.rm_visible_lines[10] {
+            active_series.push((gen_s, Color32::from_rgb(250, 204, 21), 100.0));
         }
         paint_multi_graph_ex(ui, if compact { 100.0 } else { 145.0 }, &active_series, mon.graph_smoothing);
     });
@@ -318,6 +334,7 @@ pub fn render_overview_tab(
                                         "switch_eco" => pending.push(ApiCommand::UpdateHardwareProfile(json!({ "profile": "eco_quiet" }))),
                                         "clean_temp" => pending.push(ApiCommand::CleanTempStorage),
                                         "open_compat" => app.hardware_tab = 4,
+                                        "open_processes" => app.hardware_tab = 3,
                                         _ => {}
                                     }
                                 }

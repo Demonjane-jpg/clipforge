@@ -63,6 +63,8 @@ pub enum ApiCommand {
     OpenDownloadFolder(String),
     RefreshHardware,
     RefreshResources { range: String },
+    RefreshResourcesJob { job_id: String },
+    ExportCompatReport { format: String },
     FreeHardwareMemory,
     UpdateHardwareProfile(Value),
     UpdateMonitoringSettings(Value),
@@ -868,6 +870,29 @@ fn execute_command(base: &str, tok: &str, cmd: ApiCommand, tx: &Sender<ApiEvent>
                 if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(v) {
                     let _ = tx.send(ApiEvent::HardwareUpdated(hw));
                 }
+            }
+        }
+        ApiCommand::RefreshResourcesJob { job_id } => {
+            let p = format!("/api/resources/snapshot?job_id={}", urlencoding::encode(&job_id));
+            if let Ok(v) = get_json_val(base, tok, &p, 10) {
+                if let Ok(hw) = serde_json::from_value::<HardwareSnapshot>(v) {
+                    let _ = tx.send(ApiEvent::HardwareUpdated(hw));
+                }
+            }
+        }
+        ApiCommand::ExportCompatReport { format } => {
+            let client = make_client(20);
+            let url = format!("{base}/api/resources/compatibility/export?format={}", urlencoding::encode(&format));
+            match client.get(url).header("X-ClipForge-Token", tok).send() {
+                Ok(r) if r.status().is_success() => {
+                    if let Ok(txt) = r.text() {
+                        let fname = format!("clipforge_compatibility.{format}");
+                        let _ = tx.send(ApiEvent::DiagnosticsExported { filename: fname, content: txt });
+                        emit_ok(tx, format!("Prepared compatibility report ({format})."));
+                    }
+                }
+                Ok(r) => emit_err(tx, api_error(r)),
+                Err(e) => emit_err(tx, e.to_string()),
             }
         }
         ApiCommand::UpdateMonitoringSettings(body) => {

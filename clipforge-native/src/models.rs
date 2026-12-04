@@ -601,6 +601,22 @@ pub struct HardwareProfileSettings {
     pub pause_queue_on_high_vram: bool,
     #[serde(default)]
     pub enable_cpu_offload: bool,
+    #[serde(default)]
+    pub sequential_model_loading: bool,
+    #[serde(default)]
+    pub tiled_vae: bool,
+    #[serde(default = "default_true")]
+    pub memory_efficient_attention: bool,
+    #[serde(default = "default_auto_str")]
+    pub precision_override: String,
+    #[serde(default)]
+    pub cpu_worker_threads: usize,
+    #[serde(default)]
+    pub auto_switch_profile: bool,
+    #[serde(default)]
+    pub custom_cache_dir: String,
+    #[serde(default)]
+    pub custom_temp_dir: String,
     #[serde(default = "default_cache_gb")]
     pub max_cache_gb: f64,
     #[serde(default = "default_min_disk_gb")]
@@ -641,6 +657,14 @@ impl Default for HardwareProfileSettings {
             max_concurrent_jobs: 1,
             pause_queue_on_high_vram: false,
             enable_cpu_offload: false,
+            sequential_model_loading: false,
+            tiled_vae: false,
+            memory_efficient_attention: true,
+            precision_override: "auto".into(),
+            cpu_worker_threads: 0,
+            auto_switch_profile: false,
+            custom_cache_dir: String::new(),
+            custom_temp_dir: String::new(),
             max_cache_gb: 20.0,
             min_free_disk_gb: 15.0,
             pinned_models: Vec::new(),
@@ -717,7 +741,18 @@ pub struct MonitoringSettingsInfo {
     pub graph_smoothing: bool,
     #[serde(default)]
     pub last_opened_tab: usize,
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: String,
+    #[serde(default = "default_graph_palette")]
+    pub graph_palette: String,
+    #[serde(default)]
+    pub notification_sounds: bool,
+    #[serde(default)]
+    pub hidden_overview_cards: Vec<usize>,
 }
+
+fn default_theme_mode() -> String { "dark".into() }
+fn default_graph_palette() -> String { "default".into() }
 
 impl Default for MonitoringSettingsInfo {
     fn default() -> Self {
@@ -755,6 +790,10 @@ impl Default for MonitoringSettingsInfo {
             sensor_fan: true,
             graph_smoothing: false,
             last_opened_tab: 0,
+            theme_mode: "dark".into(),
+            graph_palette: "default".into(),
+            notification_sounds: false,
+            hidden_overview_cards: Vec::new(),
         }
     }
 }
@@ -838,11 +877,17 @@ pub struct DetailedCpuInfo {
     #[serde(default)]
     pub physical_cores: Option<usize>,
     #[serde(default)]
+    pub p_cores: Option<usize>,
+    #[serde(default)]
+    pub e_cores: Option<usize>,
+    #[serde(default)]
     pub logical_threads: usize,
     #[serde(default)]
     pub util_pct: Option<f64>,
     #[serde(default)]
     pub per_core_util: Vec<f64>,
+    #[serde(default)]
+    pub per_core_clocks_mhz: Vec<u32>,
     #[serde(default)]
     pub clock_mhz: Option<u32>,
     #[serde(default)]
@@ -896,9 +941,25 @@ pub struct StorageFolderInfo {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct PhysicalDiskInfo {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub drive_type: String,
+    #[serde(default)]
+    pub health: String,
+    #[serde(default)]
+    pub size_gb: Option<f64>,
+    #[serde(default)]
+    pub temp_c: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct DetailedStorageInfo {
     #[serde(default)]
     pub drives: Vec<StorageDriveInfo>,
+    #[serde(default)]
+    pub physical_disks: Vec<PhysicalDiskInfo>,
     #[serde(default)]
     pub read_mbps: Option<f64>,
     #[serde(default)]
@@ -913,6 +974,8 @@ pub struct DetailedNetworkInfo {
     pub adapter: String,
     #[serde(default)]
     pub connection_type: String,
+    #[serde(default)]
+    pub link_speed_mbps: Option<u32>,
     #[serde(default)]
     pub download_mbps: Option<f64>,
     #[serde(default)]
@@ -1106,6 +1169,16 @@ pub struct ResourceProcessItem {
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
+    pub priority: String,
+    #[serde(default)]
+    pub step: Option<u32>,
+    #[serde(default)]
+    pub total_steps: Option<u32>,
+    #[serde(default)]
+    pub it_per_sec: Option<f64>,
+    #[serde(default)]
+    pub logs: Vec<String>,
+    #[serde(default)]
     pub can_cancel: bool,
     #[serde(default)]
     pub can_pause: bool,
@@ -1113,6 +1186,10 @@ pub struct ResourceProcessItem {
     pub can_resume: bool,
     #[serde(default)]
     pub can_force_stop: bool,
+    #[serde(default)]
+    pub can_restart: bool,
+    #[serde(default)]
+    pub can_reorder: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1215,6 +1292,10 @@ pub struct HistorySeriesMap {
     pub net_down_mbps: Vec<Option<f32>>,
     #[serde(default)]
     pub net_up_mbps: Vec<Option<f32>>,
+    #[serde(default)]
+    pub gen_active: Vec<Option<f32>>,
+    #[serde(default)]
+    pub model_vram_mb: Vec<Option<f32>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
